@@ -12,12 +12,21 @@ import java.io.IOException
 
 internal data class SourceEntry(val media: MediaEntry, val uri: Uri?, val writable: Boolean)
 
-internal data class SourceDocument(val name: String, val bytes: Long?, val modified: Long?)
+internal data class SourceDocument(val name: String, val bytes: Long?, val modified: Long?, val path: String? = null)
 
-internal data class SourceRemoval(val media: MediaEntry, val uri: Uri, val sourceName: String)
+internal enum class SourceAccess { Document, MediaStore }
+
+internal data class SourceRemoval(
+    val media: MediaEntry,
+    val uri: Uri,
+    val sourceName: String,
+    val access: SourceAccess = SourceAccess.Document,
+    val path: String? = null,
+)
 
 internal class SourceUnavailableException : IOException()
 internal class SourceMismatchException : IOException()
+internal class AmbiguousSourceException : IOException()
 internal class VaultVerificationException(cause: Exception) : IOException(cause)
 
 internal object SourceDocuments {

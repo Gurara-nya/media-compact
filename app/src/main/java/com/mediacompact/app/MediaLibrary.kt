@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.StatFs
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.LruCache
 import android.webkit.MimeTypeMap
@@ -110,7 +111,7 @@ internal class MediaLibrary(private val context: Context) {
         return MediaPage(rows, summary.first, summary.second)
     }
 
-    suspend fun add(uri: Uri, grantFlags: Int = 0) {
+    suspend fun add(uri: Uri, grantFlags: Int = 0): String {
         val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
         }?.takeIf { it.isNotBlank() } ?: "未命名媒体"
@@ -125,6 +126,7 @@ internal class MediaLibrary(private val context: Context) {
         try {
             SourceDocuments.retain(context, uri, grantFlags)
             publishStaged(listOf(id))
+            return id
         } catch (error: Exception) {
             discardStaged(listOf(id))
             throw error
@@ -279,51 +281,86 @@ internal class MediaLibrary(private val context: Context) {
         }
     }
 
-    fun prepareSourceRemoval(id: String): SourceRemoval {
+    fun pendingMedia(id: String): MediaEntry = source(id)?.media ?: throw SourceUnavailableException()
+
+    fun authorizedRemoval(id: String): SourceRemoval? {
         val source = source(id) ?: throw SourceUnavailableException()
-        val uri = source.uri?.takeIf { source.writable } ?: throw SourceUnavailableException()
-        val document = SourceDocuments.inspect(context, uri)
-        if (document.bytes != null && document.bytes != source.media.bytes) throw SourceMismatchException()
-        return SourceRemoval(source.media, uri, document.name)
+        val uri = source.uri ?: return null
+        if (source.writable) {
+            val document = runCatching { SourceDocuments.inspect(context, uri) }.getOrNull()
+            if (document != null) {
+                if (document.bytes != null && document.bytes != source.media.bytes) throw SourceMismatchException()
+                return SourceRemoval(source.media, uri, document.name)
+            }
+        }
+        val equivalent = DeviceMediaSources.equivalent(context, uri) ?: return null
+        val document = runCatching { DeviceMediaSources.inspect(resolver, equivalent) }.getOrNull() ?: return null
+        if (document.bytes != source.media.bytes) throw SourceMismatchException()
+        return SourceRemoval(source.media, equivalent, document.name, SourceAccess.MediaStore, document.path)
     }
 
-    suspend fun bindSource(id: String, uri: Uri, grantFlags: Int) {
-        val source = source(id) ?: throw SourceUnavailableException()
-        verifySource(source.media, uri)
-        currentCoroutineContext().ensureActive()
-        if (!SourceDocuments.retain(context, uri, grantFlags)) throw SourceUnavailableException()
-        val changed = database.writableDatabase.update("media", ContentValues().apply {
-            put("source_uri", uri.toString())
-        }, "id = ? AND state = 'ready' AND source_pending = 1", arrayOf(id))
-        if (changed != 1) throw SourceUnavailableException()
+    suspend fun findDeviceRemoval(id: String): SourceRemoval {
+        val entry = pendingMedia(id)
+        val copyHash = verifiedCopyHash(entry)
+        val uri = DeviceMediaSources.find(context, entry) { candidate ->
+            try {
+                val input = resolver.openInputStream(candidate) ?: throw SourceUnavailableException()
+                MessageDigest.isEqual(copyHash, digest(input, entry.bytes))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                false
+            }
+        }
+        val document = DeviceMediaSources.inspect(resolver, uri)
+        return SourceRemoval(entry, uri, document.name, SourceAccess.MediaStore, document.path)
     }
 
     suspend fun removeSource(removal: SourceRemoval) {
         val source = source(removal.media.id) ?: throw SourceUnavailableException()
-        if (source.uri != removal.uri || !source.writable) throw SourceUnavailableException()
-        verifySource(source.media, removal.uri)
+        if (removal.access == SourceAccess.Document && (source.uri != removal.uri || !source.writable)) {
+            throw SourceUnavailableException()
+        }
+        verifySource(source.media, removal)
         currentCoroutineContext().ensureActive()
-        if (!DocumentsContract.deleteDocument(resolver, removal.uri)) throw SourceUnavailableException()
+        when (removal.access) {
+            SourceAccess.Document -> {
+                if (!DocumentsContract.deleteDocument(resolver, removal.uri)) throw SourceUnavailableException()
+            }
+            SourceAccess.MediaStore -> {
+                if (!DeviceMediaSources.supported) throw SourceUnavailableException()
+                val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_TRASHED, 1) }
+                if (resolver.update(removal.uri, values, null, null) != 1) throw SourceUnavailableException()
+            }
+        }
         database.writableDatabase.update("media", ContentValues().apply {
             put("source_pending", 0)
             putNull("source_uri")
         }, "id = ? OR source_uri = ?", arrayOf(source.media.id, removal.uri.toString()))
-        SourceDocuments.release(resolver, removal.uri)
+        if (removal.access == SourceAccess.Document) SourceDocuments.release(resolver, removal.uri)
     }
 
-    private suspend fun verifySource(entry: MediaEntry, uri: Uri) {
-        val snapshot = SourceDocuments.inspect(context, uri)
-        if (snapshot.bytes != null && snapshot.bytes != entry.bytes) throw SourceMismatchException()
-        val copyHash = try {
-            digest(crypto.input(original(entry.id), entry.id), entry.bytes)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            throw VaultVerificationException(error)
+    private suspend fun verifiedCopyHash(entry: MediaEntry): ByteArray = try {
+        digest(crypto.input(original(entry.id), entry.id), entry.bytes)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        throw VaultVerificationException(error)
+    }
+
+    private suspend fun verifySource(entry: MediaEntry, removal: SourceRemoval) {
+        fun inspect(): SourceDocument = when (removal.access) {
+            SourceAccess.Document -> SourceDocuments.inspect(context, removal.uri)
+            SourceAccess.MediaStore -> DeviceMediaSources.inspect(resolver, removal.uri)
         }
-        val originalStream = resolver.openInputStream(uri) ?: throw SourceUnavailableException()
+        val snapshot = inspect()
+        if ((snapshot.bytes != null && snapshot.bytes != entry.bytes) || snapshot.name != removal.sourceName || snapshot.path != removal.path) {
+            throw SourceMismatchException()
+        }
+        val copyHash = verifiedCopyHash(entry)
+        val originalStream = resolver.openInputStream(removal.uri) ?: throw SourceUnavailableException()
         val originalHash = digest(originalStream, entry.bytes)
-        if (!MessageDigest.isEqual(copyHash, originalHash) || SourceDocuments.inspect(context, uri) != snapshot) {
+        if (!MessageDigest.isEqual(copyHash, originalHash) || inspect() != snapshot) {
             throw SourceMismatchException()
         }
     }

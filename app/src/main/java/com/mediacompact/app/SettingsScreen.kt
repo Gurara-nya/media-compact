@@ -175,7 +175,6 @@ internal fun SourceCleanupScreen(
     busy: String?,
     onBack: () -> Unit,
     onMoveSource: (SourceEntry) -> Unit,
-    onBindSource: (SourceEntry) -> Unit,
     onMore: () -> Unit,
     onRefresh: () -> Unit,
 ) {
@@ -198,7 +197,7 @@ internal fun SourceCleanupScreen(
             item { SettingsHeader("原件管理", onBack) }
             item {
                 Text(
-                    busy ?: "选择「移出原件」后，应用会核对库内副本和已授权的原件。",
+                    busy ?: "已授权的原件可直接移出。旧记录可在本机查找内容一致的文件。",
                     color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(bottom = 4.dp),
                 )
@@ -215,14 +214,14 @@ internal fun SourceCleanupScreen(
                 }
             }
             items(state.sources, key = { it.media.id }) { source ->
-                SourceCard(source, busy == null, onMoveSource, onBindSource)
+                SourceCard(source, busy == null, onMoveSource)
             }
         }
     }
 }
 
 @Composable
-private fun SourceCard(source: SourceEntry, enabled: Boolean, onMove: (SourceEntry) -> Unit, onBind: (SourceEntry) -> Unit) {
+private fun SourceCard(source: SourceEntry, enabled: Boolean, onMove: (SourceEntry) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     Surface(color = colors.surface, shape = RoundedCornerShape(22.dp)) {
@@ -233,7 +232,7 @@ private fun SourceCard(source: SourceEntry, enabled: Boolean, onMove: (SourceEnt
                 Column(Modifier.weight(1f)) {
                     Text(source.media.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val detail = Formatter.formatShortFileSize(context, source.media.bytes)
-                    val status = if (source.writable) "已授权" else "待绑定原件"
+                    val status = if (source.writable) "已授权" else "待查找原件"
                     Text("$detail · $status", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                 }
             }
@@ -241,7 +240,7 @@ private fun SourceCard(source: SourceEntry, enabled: Boolean, onMove: (SourceEnt
                 if (source.writable) {
                     TextButton(onClick = { onMove(source) }, enabled = enabled) { Text("移出原件", color = colors.error) }
                 } else {
-                    TextButton(onClick = { onBind(source) }, enabled = enabled) { Text("绑定原件") }
+                    TextButton(onClick = { onMove(source) }, enabled = enabled) { Text("查找原件") }
                 }
             }
         }

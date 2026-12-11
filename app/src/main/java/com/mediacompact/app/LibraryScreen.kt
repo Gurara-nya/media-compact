@@ -4,8 +4,11 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -23,6 +26,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
@@ -37,12 +41,14 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,6 +58,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -106,7 +114,6 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
     val settings by model.settings.collectAsState()
     val context = LocalContext.current
     var destination by rememberSaveable { mutableStateOf(LibraryDestination.Gallery) }
-    var selectingSource by rememberSaveable { mutableStateOf<String?>(null) }
     var remove by remember { mutableStateOf<MediaEntry?>(null) }
     var createBackup by remember { mutableStateOf(false) }
     var restoreUri by rememberSaveable { mutableStateOf<String?>(null) }
@@ -114,13 +121,11 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
     val documents = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) model.add(SourceDocuments.selection(result.data), result.data?.flags ?: 0)
     }
-    val sourcePicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val id = selectingSource
-        selectingSource = null
-        val uri = result.data?.data
-        if (result.resultCode == Activity.RESULT_OK && id != null && uri != null) {
-            model.bindSource(id, uri, result.data?.flags ?: 0)
-        }
+    val readPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        model.finishLookupPermission()
+    }
+    val writePermission = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
+        model.finishWritePermission(it.resultCode == Activity.RESULT_OK)
     }
     val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val uri = result.data?.data
@@ -140,10 +145,13 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
         }
     }
 
-    LaunchedEffect(state.message) {
+    LaunchedEffect(state.message, state.batchMoveIds) {
         state.message?.let {
-            snackbar.showSnackbar(it)
-            model.clearMessage(it)
+            val batch = state.batchMoveIds
+            val result = snackbar.showSnackbar(it, actionLabel = if (batch.isEmpty()) null else "移出这批",
+                duration = if (batch.isEmpty()) SnackbarDuration.Short else SnackbarDuration.Long)
+            model.clearMessage(it, batch)
+            if (result == SnackbarResult.ActionPerformed) model.prepareBatchMove(batch)
         }
     }
 
@@ -183,10 +191,6 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
                 busy = state.busy,
                 onBack = { destination = LibraryDestination.Settings },
                 onMoveSource = { source -> model.prepareSourceRemoval(source.media.id) },
-                onBindSource = { source ->
-                    selectingSource = source.media.id
-                    sourcePicker.launch(SourceDocuments.picker(multiple = false))
-                },
                 onMore = model::moreSources,
                 onRefresh = { model.refreshSettings(includeSources = true) },
             )
@@ -222,22 +226,85 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
     }
 
     settings.removal?.let { removal ->
+        val mediaStore = removal.access == SourceAccess.MediaStore
         AlertDialog(
             onDismissRequest = model::dismissSourceRemoval,
             shape = RoundedCornerShape(30.dp),
             title = { Text("移出原件？") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("应用会先核对「${removal.sourceName}」和库内副本，再从系统存储删除这份原件。系统删除可能无法恢复。")
+                    if (mediaStore) {
+                        Text("找到内容一致的本机文件。确认位置后，应用会请求系统写入权限，再核对内容并移入回收站。")
+                        Text(removal.path ?: removal.sourceName, style = MaterialTheme.typography.labelLarge)
+                    } else {
+                        Text("应用会先核对「${removal.sourceName}」和库内副本，再从系统存储删除这份原件。系统删除可能无法恢复。")
+                    }
                     Text(lastBackupLabel(settings.lastBackupAt), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             },
             confirmButton = {
-                TextButton(enabled = state.busy == null, onClick = { model.removeSource(removal) }) {
-                    Text("确认移出", color = MaterialTheme.colorScheme.error)
+                TextButton(enabled = state.busy == null, onClick = {
+                    if (mediaStore && Build.VERSION.SDK_INT >= 30) {
+                        runCatching {
+                            val request = MediaStore.createWriteRequest(context.contentResolver, listOf(removal.uri))
+                            model.awaitWritePermission(removal)
+                            writePermission.launch(IntentSenderRequest.Builder(request.intentSender).build())
+                        }.onFailure {
+                            model.finishWritePermission(false)
+                            model.notify("无法打开系统授权")
+                        }
+                    } else if (!mediaStore) model.removeSource(removal)
+                }) {
+                    Text(if (mediaStore) "确认找回的文件" else "确认移出", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = { TextButton(onClick = model::dismissSourceRemoval) { Text("取消") } },
+        )
+    }
+
+    settings.lookupPermission?.let { entry ->
+        AlertDialog(
+            onDismissRequest = model::dismissLookupPermission,
+            title = { Text("查找本机原件") },
+            text = { Text("授权后，应用会在系统开放的范围内查找与库内副本内容一致的文件。找到后会显示文件位置供你确认。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    model.askForLookupPermission(entry)
+                    readPermission.launch(DeviceMediaSources.permissions(entry.video))
+                }) { Text("授权并查找") }
+            },
+            dismissButton = { TextButton(onClick = model::dismissLookupPermission) { Text("取消") } },
+        )
+    }
+
+    if (settings.findingSource) {
+        AlertDialog(
+            onDismissRequest = model::cancelSourceLookup,
+            title = { Text("正在查找原件") },
+            text = { CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) },
+            confirmButton = { TextButton(onClick = model::cancelSourceLookup) { Text("取消") } },
+        )
+    }
+
+    val batch = settings.batchRemoval
+    if (batch.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = model::dismissBatchMove,
+            title = { Text("移出这批 ${batch.size} 项原件？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("应用会逐项核对内容，再删除核对一致的系统文件。")
+                    Column(Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState())) {
+                        batch.forEach { Text(it.sourceName, style = MaterialTheme.typography.bodyMedium) }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = state.busy == null, onClick = { model.moveBatch(batch) }) {
+                    Text("确认移出", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = model::dismissBatchMove) { Text("取消") } },
         )
     }
 

@@ -28,6 +28,7 @@ internal data class LibraryState(
     val loadFailed: Boolean = false,
     val busy: String? = null,
     val message: String? = null,
+    val batchMoveIds: List<String> = emptyList(),
     val opened: MediaEntry? = null,
 )
 
@@ -37,6 +38,9 @@ internal data class SettingsState(
     val loading: Boolean = false,
     val failed: Boolean = false,
     val removal: SourceRemoval? = null,
+    val batchRemoval: List<SourceRemoval> = emptyList(),
+    val lookupPermission: MediaEntry? = null,
+    val findingSource: Boolean = false,
     val update: UpdateResult = UpdateResult.Idle,
     val lastBackupAt: Long = 0,
 )
@@ -57,6 +61,8 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     private var writeJob: Job? = null
     private var settingsJob: Job? = null
     private var prepareSourceJob: Job? = null
+    private var pendingLookup: MediaEntry? = null
+    private var pendingWrite: SourceRemoval? = null
     private var pendingBackupPassword: CharArray? = null
 
     init {
@@ -125,13 +131,17 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         pageJob?.cancel()
         writeJob = viewModelScope.launch {
             var imported = 0
+            val movable = mutableListOf<String>()
             uris.forEachIndexed { index, uri ->
                 mutableState.update { it.copy(busy = "正在添加 ${index + 1} / ${uris.size}") }
                 try {
-                    withContext(Dispatchers.IO) {
+                    val authorized = withContext(Dispatchers.IO) {
                         prepareCatalog()
-                        library.add(uri, grantFlags)
+                        val id = library.add(uri, grantFlags)
+                        runCatching { library.authorizedRemoval(id) }.getOrNull()
+                            ?.takeIf { it.access == SourceAccess.Document }
                     }
+                    authorized?.let { movable += it.media.id }
                     imported++
                 } catch (error: CancellationException) {
                     throw error
@@ -146,7 +156,7 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
                     imported == 0 -> "添加失败，请检查媒体读取权限和可用空间"
                     else -> "已添加 $imported 项，$failed 项添加失败"
                 }
-                it.copy(busy = null, message = message)
+                it.copy(busy = null, message = message, batchMoveIds = movable)
             }
             refresh()
         }
@@ -231,35 +241,111 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         prepareSourceJob?.cancel()
         prepareSourceJob = viewModelScope.launch {
             try {
-                val removal = withContext(Dispatchers.IO) { library.prepareSourceRemoval(id) }
-                mutableSettings.update { it.copy(removal = removal) }
+                val (entry, removal) = withContext(Dispatchers.IO) { library.pendingMedia(id) to library.authorizedRemoval(id) }
+                when {
+                    removal != null -> mutableSettings.update { it.copy(removal = removal) }
+                    !DeviceMediaSources.supported -> notify("这项原件的旧授权已失效。系统相册定位需要 Android 11 或更新版本")
+                    DeviceMediaSources.canRead(getApplication<Application>(), entry.video) -> lookUpSource(entry)
+                    else -> mutableSettings.update { it.copy(lookupPermission = entry) }
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (_: SourceMismatchException) {
-                notify("所选文件与库内副本不一致，源文件已保留")
+                notify("原件与库内副本不一致，系统文件已保留")
             } catch (_: Exception) {
-                notify("暂时无法移出这项原件，可在设置的原件管理中查看授权")
+                notify("这项媒体暂无可移出的原件")
             }
         }
     }
 
-    fun bindSource(id: String, uri: Uri, grantFlags: Int) {
+    fun askForLookupPermission(entry: MediaEntry) {
+        pendingLookup = entry
+        dismissLookupPermission()
+    }
+
+    fun dismissLookupPermission() = mutableSettings.update { it.copy(lookupPermission = null) }
+
+    fun finishLookupPermission() {
+        val entry = pendingLookup ?: return
+        pendingLookup = null
+        if (!DeviceMediaSources.canRead(getApplication<Application>(), entry.video)) {
+            notify("系统未授予读取权限，查找已取消")
+            return
+        }
+        prepareSourceJob?.cancel()
+        prepareSourceJob = viewModelScope.launch { lookUpSource(entry) }
+    }
+
+    private suspend fun lookUpSource(entry: MediaEntry) {
+        mutableSettings.update { it.copy(findingSource = true) }
+        try {
+            val removal = withContext(Dispatchers.IO) { library.findDeviceRemoval(entry.id) }
+            mutableSettings.update { it.copy(removal = removal) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: AmbiguousSourceException) {
+            notify("找到多份内容相同的系统文件，已保留全部文件")
+        } catch (_: SourceMismatchException) {
+            notify("授权范围内未找到内容一致的本机文件")
+        } catch (_: VaultVerificationException) {
+            notify("库内副本校验失败，系统文件已保留")
+        } catch (_: Exception) {
+            notify("无法查找本机文件，请检查系统相册权限")
+        } finally {
+            mutableSettings.update { it.copy(findingSource = false) }
+        }
+    }
+
+    fun cancelSourceLookup() {
+        prepareSourceJob?.cancel()
+        mutableSettings.update { it.copy(findingSource = false) }
+    }
+
+    fun awaitWritePermission(removal: SourceRemoval) {
+        pendingWrite = removal
+        dismissSourceRemoval()
+    }
+
+    fun finishWritePermission(granted: Boolean) {
+        val removal = pendingWrite ?: return
+        pendingWrite = null
+        if (granted) removeSource(removal) else notify("已取消移出")
+    }
+
+    fun prepareBatchMove(ids: List<String>) {
         if (writeJob?.isActive == true) return
-        writeJob = viewModelScope.launch {
-            mutableState.update { it.copy(busy = "正在核对原件") }
-            val message = try {
-                withContext(Dispatchers.IO) { library.bindSource(id, uri, grantFlags) }
-                "原件已绑定，可以直接移出"
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: SourceMismatchException) {
-                "所选文件与库内副本的内容不一致"
-            } catch (_: VaultVerificationException) {
-                "库内副本校验失败，无法绑定原件"
-            } catch (_: Exception) {
-                "系统未授予此文件可保留的读写权限"
+        prepareSourceJob?.cancel()
+        prepareSourceJob = viewModelScope.launch {
+            val removals = withContext(Dispatchers.IO) {
+                ids.mapNotNull { runCatching { library.authorizedRemoval(it) }.getOrNull() }
+                    .filter { it.access == SourceAccess.Document }.distinctBy { it.uri }
             }
-            mutableState.update { it.copy(busy = null, message = message) }
+            if (removals.isEmpty()) notify("这批媒体暂无可移出的原件")
+            else mutableSettings.update { it.copy(batchRemoval = removals) }
+        }
+    }
+
+    fun dismissBatchMove() = mutableSettings.update { it.copy(batchRemoval = emptyList()) }
+
+    fun moveBatch(removals: List<SourceRemoval>) {
+        if (writeJob?.isActive == true || removals.isEmpty()) return
+        dismissBatchMove()
+        writeJob = viewModelScope.launch {
+            var moved = 0
+            removals.forEachIndexed { index, removal ->
+                mutableState.update { it.copy(busy = "正在核对并移出 ${index + 1} / ${removals.size}") }
+                try {
+                    withContext(Dispatchers.IO) { library.removeSource(removal) }
+                    moved++
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    // Continue with the remaining explicitly confirmed sources.
+                }
+            }
+            val retained = removals.size - moved
+            val message = if (retained == 0) "已移出 $moved 项原件" else "已移出 $moved 项，保留 $retained 项待核对"
+            mutableState.update { it.copy(busy = null, message = message, batchMoveIds = emptyList()) }
             refreshSettings(includeSources = true)
         }
     }
@@ -274,7 +360,7 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
             mutableState.update { it.copy(busy = "正在校验并清理源文件") }
             val message = try {
                 withContext(Dispatchers.IO) { library.removeSource(removal) }
-                "已移出原件"
+                if (removal.access == SourceAccess.MediaStore) "已将匹配文件移入系统回收站" else "已移出原件"
             } catch (error: CancellationException) {
                 throw error
             } catch (_: SourceMismatchException) {
@@ -371,7 +457,7 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         super.onCleared()
     }
 
-    fun notify(message: String) = mutableState.update { it.copy(message = message) }
+    fun notify(message: String) = mutableState.update { it.copy(message = message, batchMoveIds = emptyList()) }
 
     suspend fun thumbnail(entry: MediaEntry): Bitmap? = loadBitmap { library.thumbnail(entry) }
 
@@ -385,8 +471,10 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    fun clearMessage(message: String) {
-        mutableState.update { if (it.message == message) it.copy(message = null) else it }
+    fun clearMessage(message: String, batch: List<String>) {
+        mutableState.update {
+            if (it.message == message && it.batchMoveIds == batch) it.copy(message = null, batchMoveIds = emptyList()) else it
+        }
     }
 
     private companion object { const val PAGE_SIZE = 60 }

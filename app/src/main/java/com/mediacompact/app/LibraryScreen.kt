@@ -1,6 +1,9 @@
 package com.mediacompact.app
 
+import android.app.Activity
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -49,6 +52,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -63,6 +67,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -86,19 +91,56 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import java.util.Locale
+import kotlin.math.cos
+import kotlin.math.sin
+
+private enum class LibraryDestination { Gallery, Settings, Sources }
 
 @Composable
 internal fun MediaCompactApp(model: LibraryViewModel) {
     val state by model.state.collectAsState()
+    val settings by model.settings.collectAsState()
+    val context = LocalContext.current
+    var destination by rememberSaveable { mutableStateOf(LibraryDestination.Gallery) }
+    var selectingSource by rememberSaveable { mutableStateOf<String?>(null) }
     var remove by remember { mutableStateOf<MediaEntry?>(null) }
+    var createBackup by remember { mutableStateOf(false) }
+    var restoreUri by rememberSaveable { mutableStateOf<String?>(null) }
     val snackbar = remember { SnackbarHostState() }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(), model::add)
-    val documents = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::add)
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { model.add(it) }
+    val documents = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) model.add(SourceDocuments.selection(result.data), result.data?.flags ?: 0)
+    }
+    val sourcePicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val source = model.settings.value.sources.find { it.media.id == selectingSource }
+        selectingSource = null
+        val uri = result.data?.data
+        if (result.resultCode == Activity.RESULT_OK && source != null && uri != null) model.prepareSourceRemoval(source, uri)
+    }
+    val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val uri = result.data?.data
+        val entry = model.state.value.opened
+        if (result.resultCode == Activity.RESULT_OK && entry != null && uri != null) model.export(entry, uri)
+    }
+    val backupDestination = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        model.backupDestinationSelected(uri)
+    }
+    val backupSource = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        restoreUri = uri?.toString()
+    }
+
+    LaunchedEffect(destination) {
+        if (destination != LibraryDestination.Gallery) {
+            model.refreshSettings(includeSources = destination == LibraryDestination.Sources)
+        }
+    }
 
     LaunchedEffect(state.message) {
         state.message?.let {
@@ -109,21 +151,59 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         val opened = state.opened
-        if (opened == null) {
-            Gallery(
+        when {
+            opened != null -> MediaPreview(
+                entry = opened,
+                model = model,
+                onClose = { model.open(null) },
+                onRemove = { remove = opened },
+                onExport = {
+                    if (state.busy == null) exportPicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = opened.mime
+                        putExtra(Intent.EXTRA_TITLE, opened.name)
+                    })
+                },
+            )
+            destination == LibraryDestination.Settings -> SettingsScreen(
+                state = settings,
+                busy = state.busy,
+                onBack = { destination = LibraryDestination.Gallery },
+                onCleanup = { destination = LibraryDestination.Sources },
+                onCreateBackup = { createBackup = true },
+                onRestoreBackup = { backupSource.launch(arrayOf("application/*")) },
+                onCheckUpdates = model::checkUpdates,
+                onOpenLink = { url ->
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                        .onFailure { model.notify("无法打开浏览器") }
+                },
+                onRefresh = { model.refreshSettings() },
+            )
+            destination == LibraryDestination.Sources -> SourceCleanupScreen(
+                state = settings,
+                busy = state.busy,
+                onBack = { destination = LibraryDestination.Settings },
+                onUseSource = { source -> source.uri?.let { model.prepareSourceRemoval(source, it) } },
+                onChooseSource = { source ->
+                    selectingSource = source.media.id
+                    sourcePicker.launch(SourceDocuments.picker(multiple = false))
+                },
+                onMore = model::moreSources,
+                onRefresh = { model.refreshSettings(includeSources = true) },
+            )
+            else -> Gallery(
                 state = state,
                 model = model,
+                onSettings = { destination = LibraryDestination.Settings },
                 onAddPhotos = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
-                onAddFiles = { documents.launch(arrayOf("image/*", "video/*")) },
+                onAddFiles = { documents.launch(SourceDocuments.picker(multiple = true)) },
                 onRemove = { remove = it },
             )
-        } else {
-            MediaPreview(opened, model, onClose = { model.open(null) }, onRemove = { remove = opened })
         }
         SnackbarHost(
             hostState = snackbar,
             modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
-                .padding(start = 16.dp, end = 16.dp, bottom = 86.dp),
+                .padding(start = 16.dp, end = 16.dp, bottom = if (destination == LibraryDestination.Gallery) 86.dp else 16.dp),
         )
     }
 
@@ -142,12 +222,89 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
             dismissButton = { TextButton(onClick = { remove = null }) { Text("取消") } },
         )
     }
+
+    settings.removal?.let { removal ->
+        AlertDialog(
+            onDismissRequest = model::dismissSourceRemoval,
+            shape = RoundedCornerShape(30.dp),
+            title = { Text("删除源文件？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("「${removal.sourceName}」将从系统存储删除。应用会先校验它与库内副本的完整内容，删除后可能无法恢复。")
+                    Text(lastBackupLabel(settings.lastBackupAt), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = state.busy == null, onClick = { model.removeSource(removal) }) {
+                    Text("确认删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = model::dismissSourceRemoval) { Text("取消") } },
+        )
+    }
+
+    if (createBackup || restoreUri != null) {
+        val target = restoreUri
+        BackupPasswordDialog(restore = target != null, onDismiss = {
+            createBackup = false
+            restoreUri = null
+        }, onConfirm = { password ->
+            createBackup = false
+            restoreUri = null
+            if (target != null) {
+                model.backup(Uri.parse(target), password, restore = true)
+            } else {
+                model.chooseBackupDestination(password)
+                backupDestination.launch("MediaCompact-backup.mcv")
+            }
+        })
+    }
+}
+
+@Composable
+private fun BackupPasswordDialog(restore: Boolean, onDismiss: () -> Unit, onConfirm: (CharArray) -> Unit) {
+    var password by remember { mutableStateOf("") }
+    var repeated by remember { mutableStateOf("") }
+    val valid = if (restore) password.isNotEmpty() else password.length >= 8 && password == repeated
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(30.dp),
+        title = { Text(if (restore) "恢复加密备份" else "为备份设置密码") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(if (restore) "恢复会把备份里的媒体添加到当前库。" else "请牢记备份密码，换机恢复时需要它。")
+                OutlinedTextField(
+                    value = password, onValueChange = { password = it },
+                    label = { Text("备份密码") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    supportingText = if (restore) null else {{ Text("至少 8 个字符") }},
+                )
+                if (!restore) OutlinedTextField(
+                    value = repeated, onValueChange = { repeated = it },
+                    label = { Text("再输一次密码") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = valid, onClick = {
+                val secret = password.toCharArray()
+                password = ""
+                repeated = ""
+                onConfirm(secret)
+            }) { Text(if (restore) "确认恢复" else "选择保存位置") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
 }
 
 @Composable
 private fun Gallery(
     state: LibraryState,
     model: LibraryViewModel,
+    onSettings: () -> Unit,
     onAddPhotos: () -> Unit,
     onAddFiles: () -> Unit,
     onRemove: (MediaEntry) -> Unit,
@@ -179,7 +336,7 @@ private fun Gallery(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
-                LibraryHeader(state, model::query, model::filter)
+                LibraryHeader(state, model::query, model::filter, onSettings)
             }
             when {
                 state.loadFailed -> item(span = { GridItemSpan(maxLineSpan) }) {
@@ -251,7 +408,7 @@ private fun Gallery(
 }
 
 @Composable
-private fun LibraryHeader(state: LibraryState, onQuery: (String) -> Unit, onFilter: (MediaFilter) -> Unit) {
+private fun LibraryHeader(state: LibraryState, onQuery: (String) -> Unit, onFilter: (MediaFilter) -> Unit, onSettings: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val focus = LocalFocusManager.current
     val context = LocalContext.current
@@ -266,11 +423,11 @@ private fun LibraryHeader(state: LibraryState, onQuery: (String) -> Unit, onFilt
                     color = colors.onSurfaceVariant,
                 )
             }
-            Surface(shape = CircleShape, color = colors.primaryContainer) {
+            Surface(onClick = onSettings, shape = CircleShape, color = colors.primaryContainer) {
                 Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Mark(Glyph.Lock, colors.onPrimaryContainer, 14.dp)
+                    Mark(Glyph.Settings, colors.onPrimaryContainer, 16.dp)
                     Spacer(Modifier.width(6.dp))
-                    Text("仅本机", color = colors.onPrimaryContainer, style = MaterialTheme.typography.labelMedium)
+                    Text("设置", color = colors.onPrimaryContainer, style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -393,7 +550,7 @@ private fun durationLabel(ms: Long): String {
     }
 }
 
-internal enum class Glyph { Add, Search, Image, Video, Play, Lock, Close, Back, Trash, Folder }
+internal enum class Glyph { Add, Search, Image, Video, Play, Settings, Close, Back, Trash, Folder, Export }
 
 @Composable
 internal fun Mark(glyph: Glyph, color: Color, size: Dp, description: String? = null) {
@@ -422,10 +579,15 @@ internal fun Mark(glyph: Glyph, color: Color, size: Dp, description: String? = n
                     drawPath(Path().apply { moveTo(10f, 9f); lineTo(15.8f, 12f); lineTo(10f, 15f); close() }, color)
                 }
                 Glyph.Play -> drawPath(Path().apply { moveTo(7f, 4f); lineTo(20f, 12f); lineTo(7f, 20f); close() }, color)
-                Glyph.Lock -> {
-                    drawRoundRect(color, Offset(5f, 10f), Size(14f, 10f), CornerRadius(2.5f), style = stroke)
-                    drawArc(color, 180f, 180f, false, Offset(8f, 4f), Size(8f, 8f), style = stroke)
-                    line(8f, 8f, 8f, 10f); line(16f, 8f, 16f, 10f); line(12f, 14f, 12f, 16f)
+                Glyph.Settings -> {
+                    drawCircle(color, 7f, Offset(12f, 12f), style = stroke)
+                    drawCircle(color, 2.3f, Offset(12f, 12f), style = stroke)
+                    for (step in 0 until 8) {
+                        val angle = step * Math.PI / 4
+                        val x = cos(angle).toFloat()
+                        val y = sin(angle).toFloat()
+                        line(12f + x * 7f, 12f + y * 7f, 12f + x * 9.5f, 12f + y * 9.5f)
+                    }
                 }
                 Glyph.Close -> { line(6f, 6f, 18f, 18f); line(18f, 6f, 6f, 18f) }
                 Glyph.Back -> { line(5f, 12f, 19f, 12f); line(5f, 12f, 11f, 6f); line(5f, 12f, 11f, 18f) }
@@ -448,6 +610,14 @@ internal fun Mark(glyph: Glyph, color: Color, size: Dp, description: String? = n
                     quadraticTo(3f, 5f, 4f, 5f)
                     close()
                 }, color, style = stroke)
+                Glyph.Export -> {
+                    line(12f, 3f, 12f, 15f)
+                    line(8f, 11f, 12f, 15f)
+                    line(16f, 11f, 12f, 15f)
+                    line(5f, 14f, 5f, 19f)
+                    line(5f, 19f, 19f, 19f)
+                    line(19f, 19f, 19f, 14f)
+                }
             }
         }
     }

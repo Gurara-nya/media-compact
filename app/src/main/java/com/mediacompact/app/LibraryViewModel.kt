@@ -1,6 +1,7 @@
 package com.mediacompact.app
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
@@ -30,15 +31,31 @@ internal data class LibraryState(
     val opened: MediaEntry? = null,
 )
 
+internal data class SettingsState(
+    val storage: LibraryStorage? = null,
+    val sources: List<SourceEntry> = emptyList(),
+    val loading: Boolean = false,
+    val failed: Boolean = false,
+    val removal: SourceRemoval? = null,
+    val update: UpdateResult = UpdateResult.Idle,
+    val lastBackupAt: Long = 0,
+)
+
 internal class LibraryViewModel(application: Application) : AndroidViewModel(application) {
     val library = MediaLibrary(application)
     private val mutableState = MutableStateFlow(LibraryState())
     val state = mutableState.asStateFlow()
+    private val preferences = application.getSharedPreferences("media_compact_settings", Context.MODE_PRIVATE)
+    private val mutableSettings = MutableStateFlow(SettingsState(lastBackupAt = preferences.getLong("last_backup_at", 0)))
+    val settings = mutableSettings.asStateFlow()
     private val previewIo = Dispatchers.IO.limitedParallelism(3)
     private val catalogSetup = Mutex()
     private var catalogReady = false
     private var pageJob: Job? = null
     private var writeJob: Job? = null
+    private var settingsJob: Job? = null
+    private var prepareSourceJob: Job? = null
+    private var pendingBackupPassword: CharArray? = null
 
     init {
         refresh()
@@ -101,7 +118,7 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    fun add(uris: List<Uri>) {
+    fun add(uris: List<Uri>, grantFlags: Int = 0) {
         if (uris.isEmpty() || writeJob?.isActive == true) return
         pageJob?.cancel()
         writeJob = viewModelScope.launch {
@@ -111,7 +128,7 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
                 try {
                     withContext(Dispatchers.IO) {
                         prepareCatalog()
-                        library.add(uri)
+                        library.add(uri, grantFlags)
                     }
                     imported++
                 } catch (error: CancellationException) {
@@ -153,6 +170,167 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
             refresh()
         }
     }
+
+    fun refreshSettings(includeSources: Boolean = false) {
+        settingsJob?.cancel()
+        mutableSettings.update { it.copy(loading = true, failed = false) }
+        settingsJob = viewModelScope.launch {
+            try {
+                val (storage, sources) = withContext(Dispatchers.IO) {
+                    prepareCatalog()
+                    library.storage() to if (includeSources) library.sources(0, PAGE_SIZE) else null
+                }
+                mutableSettings.update { it.copy(storage = storage, sources = sources ?: it.sources, loading = false) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                mutableSettings.update { it.copy(loading = false, failed = true) }
+            }
+        }
+    }
+
+    fun moreSources() {
+        val current = settings.value
+        if (settingsJob?.isActive == true || writeJob?.isActive == true ||
+            current.sources.size >= (current.storage?.pendingSources ?: 0)
+        ) return
+        settingsJob = viewModelScope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) { library.sources(current.sources.size, PAGE_SIZE) }
+                mutableSettings.update { it.copy(sources = it.sources + page) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                notify("无法载入更多源文件")
+            }
+        }
+    }
+
+    fun prepareSourceRemoval(source: SourceEntry, uri: Uri) {
+        if (writeJob?.isActive == true) return
+        prepareSourceJob?.cancel()
+        prepareSourceJob = viewModelScope.launch {
+            try {
+                val removal = withContext(Dispatchers.IO) { library.prepareSourceRemoval(source, uri) }
+                mutableSettings.update { it.copy(removal = removal) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: SourceMismatchException) {
+                notify("所选文件与库内副本不一致，源文件已保留")
+            } catch (_: Exception) {
+                notify("这个位置无法授权删除，请选取设备里的对应源文件")
+            }
+        }
+    }
+
+    fun dismissSourceRemoval() = mutableSettings.update { it.copy(removal = null) }
+
+    fun removeSource(removal: SourceRemoval) {
+        if (writeJob?.isActive == true) return
+        dismissSourceRemoval()
+        settingsJob?.cancel()
+        writeJob = viewModelScope.launch {
+            mutableState.update { it.copy(busy = "正在校验并清理源文件") }
+            val message = try {
+                withContext(Dispatchers.IO) { library.removeSource(removal) }
+                "已删除源文件"
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: SourceMismatchException) {
+                "所选文件与库内副本不一致，源文件已保留"
+            } catch (_: VaultVerificationException) {
+                "库内副本校验失败，源文件已保留"
+            } catch (_: Exception) {
+                "无法清理源文件，请在系统文件管理器确认文件状态"
+            }
+            mutableState.update { it.copy(busy = null, message = message) }
+            refreshSettings(includeSources = true)
+        }
+    }
+
+    fun checkUpdates() {
+        if (settings.value.update == UpdateResult.Checking) return
+        mutableSettings.update { it.copy(update = UpdateResult.Checking) }
+        viewModelScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) { ReleaseUpdates.check(BuildConfig.VERSION_NAME) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                UpdateResult.Failed
+            }
+            mutableSettings.update { it.copy(update = result) }
+        }
+    }
+
+    fun export(entry: MediaEntry, uri: Uri) {
+        if (writeJob?.isActive == true) return
+        writeJob = viewModelScope.launch {
+            mutableState.update { it.copy(busy = "正在导出原件") }
+            val message = try {
+                withContext(Dispatchers.IO) { library.export(entry, uri) }
+                "已导出原件"
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                "无法完成导出，请检查选定位置的访问权限和可用空间"
+            }
+            mutableState.update { it.copy(busy = null, message = message) }
+        }
+    }
+
+    fun backup(uri: Uri, password: CharArray, restore: Boolean) {
+        if (writeJob?.isActive == true) {
+            password.fill('\u0000')
+            return
+        }
+        pageJob?.cancel()
+        writeJob = viewModelScope.launch {
+            mutableState.update { it.copy(busy = if (restore) "正在恢复备份" else "正在加密备份") }
+            val message = try {
+                withContext(Dispatchers.IO) {
+                    prepareCatalog()
+                    if (restore) {
+                        val count = library.restore(uri, password)
+                        "已从备份恢复 $count 项"
+                    } else {
+                        library.backup(uri, password)
+                        val now = System.currentTimeMillis()
+                        preferences.edit().putLong("last_backup_at", now).apply()
+                        mutableSettings.update { it.copy(lastBackupAt = now) }
+                        "加密备份已保存"
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                if (restore) "恢复失败，请检查密码、备份文件和可用空间" else "备份失败，请检查保存位置和可用空间"
+            } finally {
+                password.fill('\u0000')
+            }
+            mutableState.update { it.copy(busy = null, message = message) }
+            if (restore) refresh()
+            refreshSettings()
+        }
+    }
+
+    fun chooseBackupDestination(password: CharArray) {
+        pendingBackupPassword?.fill('\u0000')
+        pendingBackupPassword = password
+    }
+
+    fun backupDestinationSelected(uri: Uri?) {
+        val password = pendingBackupPassword ?: return
+        pendingBackupPassword = null
+        if (uri == null) password.fill('\u0000') else backup(uri, password, restore = false)
+    }
+
+    override fun onCleared() {
+        pendingBackupPassword?.fill('\u0000')
+        super.onCleared()
+    }
+
+    fun notify(message: String) = mutableState.update { it.copy(message = message) }
 
     suspend fun thumbnail(entry: MediaEntry): Bitmap? = loadBitmap { library.thumbnail(entry) }
 

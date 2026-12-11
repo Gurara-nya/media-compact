@@ -1,0 +1,166 @@
+package com.mediacompact.app
+
+import com.google.crypto.tink.Aead
+import com.google.crypto.tink.KeysetHandle
+import com.google.crypto.tink.RegistryConfiguration
+import com.google.crypto.tink.StreamingAead
+import com.google.crypto.tink.TinkProtoKeysetFormat
+import com.google.crypto.tink.streamingaead.PredefinedStreamingAeadParameters
+import com.google.crypto.tink.streamingaead.StreamingAeadConfig
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
+
+internal object VaultBackup {
+    private val magic = "MCVAULT1".encodeToByteArray()
+    private const val SALT_SIZE = 16
+    private const val MAX_KEYSET = 64 * 1024
+    private const val MAX_STRING = 64 * 1024
+    private const val MAX_RECORDS = 1_000_000
+
+    suspend fun write(
+        destination: OutputStream,
+        password: CharArray,
+        media: List<MediaEntry>,
+        open: (MediaEntry) -> InputStream,
+    ) {
+        require(media.size <= MAX_RECORDS)
+        StreamingAeadConfig.register()
+        val salt = ByteArray(SALT_SIZE).also(SecureRandom()::nextBytes)
+        val context = magic + salt
+        val keyset = KeysetHandle.generateNew(PredefinedStreamingAeadParameters.AES128_GCM_HKDF_1MB)
+        val wrapped = TinkProtoKeysetFormat.serializeEncryptedKeyset(keyset, passwordAead(password, salt), context)
+        val coroutine = currentCoroutineContext()
+        val buffer = ByteArray(256 * 1024)
+        DataOutputStream(BufferedOutputStream(destination)).use { outer ->
+            outer.write(context)
+            outer.writeInt(wrapped.size)
+            outer.write(wrapped)
+            val primitive = keyset.getPrimitive(RegistryConfiguration.get(), StreamingAead::class.java)
+            DataOutputStream(primitive.newEncryptingStream(outer, context)).use { output ->
+                output.writeInt(media.size)
+                for (item in media) {
+                    coroutine.ensureActive()
+                    output.writeString(item.name)
+                    output.writeString(item.mime)
+                    output.writeLong(item.bytes)
+                    open(item).use { input ->
+                        var remaining = item.bytes
+                        while (remaining > 0) {
+                            coroutine.ensureActive()
+                            val size = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                            if (size < 0) throw EOFException("Media ended during backup")
+                            output.write(buffer, 0, size)
+                            remaining -= size
+                        }
+                        if (input.read() != -1) throw IOException("Unexpected media length")
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun read(source: InputStream, password: CharArray, restore: suspend (String, String, InputStream) -> Unit) {
+        StreamingAeadConfig.register()
+        val coroutine = currentCoroutineContext()
+        DataInputStream(BufferedInputStream(source)).use { outer ->
+            if (!outer.readField(magic.size).contentEquals(magic)) throw IOException("Unrecognized media backup")
+            val salt = outer.readField(SALT_SIZE)
+            val context = magic + salt
+            val keyLength = outer.readInt()
+            if (keyLength !in 1..MAX_KEYSET) throw IOException("Invalid backup keyset length")
+            val keyset = TinkProtoKeysetFormat.parseEncryptedKeyset(outer.readField(keyLength), passwordAead(password, salt), context)
+            val primitive = keyset.getPrimitive(RegistryConfiguration.get(), StreamingAead::class.java)
+            DataInputStream(BufferedInputStream(primitive.newDecryptingStream(outer, context))).use { input ->
+                val count = input.readInt()
+                if (count !in 0..MAX_RECORDS) throw IOException("Invalid backup item count")
+                repeat(count) {
+                    coroutine.ensureActive()
+                    val name = input.readString()
+                    val mime = input.readString()
+                    val bytes = input.readLong()
+                    if (bytes <= 0 || !(mime.startsWith("image/") || mime.startsWith("video/"))) {
+                        throw IOException("Invalid media record")
+                    }
+                    restore(name, mime, RecordInput(input, bytes))
+                }
+                if (input.read() != -1) throw IOException("Unexpected data at the end of the backup")
+            }
+        }
+    }
+
+    private fun DataOutputStream.writeString(value: String) {
+        val encoded = value.encodeToByteArray()
+        if (encoded.size > MAX_STRING) throw IOException("Backup metadata is too long")
+        writeInt(encoded.size)
+        write(encoded)
+    }
+
+    private fun DataInputStream.readString(): String {
+        val length = readInt()
+        if (length !in 0..MAX_STRING) throw IOException("Invalid backup metadata length")
+        return readField(length).decodeToString()
+    }
+
+    private fun DataInputStream.readField(size: Int) = ByteArray(size).also(::readFully)
+
+    private fun passwordAead(password: CharArray, salt: ByteArray): Aead {
+        val spec = PBEKeySpec(password, salt, 600_000, 256)
+        val material = try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+        val key = SecretKeySpec(material, "AES")
+        material.fill(0)
+        return object : Aead {
+            override fun encrypt(plaintext: ByteArray, associatedData: ByteArray): ByteArray {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                check(cipher.iv.size == 12)
+                cipher.updateAAD(associatedData)
+                return cipher.iv + cipher.doFinal(plaintext)
+            }
+
+            override fun decrypt(ciphertext: ByteArray, associatedData: ByteArray): ByteArray {
+                if (ciphertext.size < 28) throw IOException("Truncated backup keyset")
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, ciphertext, 0, 12))
+                cipher.updateAAD(associatedData)
+                return cipher.doFinal(ciphertext, 12, ciphertext.size - 12)
+            }
+        }
+    }
+
+    private class RecordInput(private val input: InputStream, private var remaining: Long) : InputStream() {
+        override fun read(buffer: ByteArray, offset: Int, size: Int): Int {
+            if (size == 0) return 0
+            if (remaining == 0L) return -1
+            val count = input.read(buffer, offset, minOf(remaining, size.toLong()).toInt())
+            if (count < 0) throw EOFException("Media record is truncated")
+            remaining -= count
+            return count
+        }
+
+        override fun read(): Int {
+            if (remaining == 0L) return -1
+            val byte = input.read()
+            if (byte < 0) throw EOFException("Media record is truncated")
+            remaining--
+            return byte
+        }
+    }
+}

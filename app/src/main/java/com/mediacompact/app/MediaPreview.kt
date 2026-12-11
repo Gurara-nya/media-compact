@@ -66,7 +66,13 @@ import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
 
 @Composable
-internal fun MediaPreview(entry: MediaEntry, model: LibraryViewModel, onClose: () -> Unit, onRemove: () -> Unit) {
+internal fun MediaPreview(
+    entry: MediaEntry,
+    model: LibraryViewModel,
+    onClose: () -> Unit,
+    onRemove: () -> Unit,
+    onExport: () -> Unit,
+) {
     BackHandler(onBack = onClose)
     val activity = LocalActivity.current
     DisposableEffect(activity) {
@@ -90,6 +96,7 @@ internal fun MediaPreview(entry: MediaEntry, model: LibraryViewModel, onClose: (
                 color = Color.White, style = MaterialTheme.typography.titleMedium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
+            IconButton(onClick = onExport) { Mark(Glyph.Export, Color.White, 22.dp, "导出原件") }
             IconButton(onClick = onRemove) { Mark(Glyph.Trash, Color.White, 22.dp, "删除媒体") }
         }
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {

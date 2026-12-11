@@ -1,0 +1,454 @@
+package com.mediacompact.app
+
+import android.graphics.Bitmap
+import android.text.format.Formatter
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import java.util.Locale
+
+@Composable
+internal fun MediaCompactApp(model: LibraryViewModel) {
+    val state by model.state.collectAsState()
+    var remove by remember { mutableStateOf<MediaEntry?>(null) }
+    val snackbar = remember { SnackbarHostState() }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(), model::add)
+    val documents = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), model::add)
+
+    LaunchedEffect(state.message) {
+        state.message?.let {
+            snackbar.showSnackbar(it)
+            model.clearMessage(it)
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        val opened = state.opened
+        if (opened == null) {
+            Gallery(
+                state = state,
+                model = model,
+                onAddPhotos = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
+                onAddFiles = { documents.launch(arrayOf("image/*", "video/*")) },
+                onRemove = { remove = it },
+            )
+        } else {
+            MediaPreview(opened, model, onClose = { model.open(null) }, onRemove = { remove = opened })
+        }
+        SnackbarHost(
+            hostState = snackbar,
+            modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, bottom = 86.dp),
+        )
+    }
+
+    remove?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { remove = null },
+            shape = RoundedCornerShape(30.dp),
+            title = { Text("从媒体库删除？") },
+            text = { Text(entry.name, maxLines = 4, overflow = TextOverflow.Ellipsis) },
+            confirmButton = {
+                TextButton(enabled = state.busy == null, onClick = {
+                    remove = null
+                    model.delete(entry)
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { remove = null }) { Text("取消") } },
+        )
+    }
+}
+
+@Composable
+private fun Gallery(
+    state: LibraryState,
+    model: LibraryViewModel,
+    onAddPhotos: () -> Unit,
+    onAddFiles: () -> Unit,
+    onRemove: (MediaEntry) -> Unit,
+) {
+    val grid = rememberLazyGridState()
+    val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val colors = MaterialTheme.colorScheme
+    var sources by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.filter, state.query) { grid.scrollToItem(0) }
+    LaunchedEffect(state.items.size, state.count, state.loading) {
+        if (!state.loading && state.items.isNotEmpty() && state.items.size < state.count) {
+            snapshotFlow { grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }.collect { index ->
+                if (index >= state.items.size - 6) model.loadMore()
+            }
+        }
+    }
+
+    Box(
+        Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 148.dp),
+            modifier = Modifier.widthIn(max = 920.dp).fillMaxSize(),
+            state = grid,
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 132.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
+                LibraryHeader(state, model::query, model::filter)
+            }
+            when {
+                state.loadFailed -> item(span = { GridItemSpan(maxLineSpan) }) {
+                    EmptyCard("媒体库暂时无法打开", "", Glyph.Image) {
+                        TextButton(onClick = { model.refresh() }) { Text("重试") }
+                    }
+                }
+                state.loading && state.items.isEmpty() -> item(span = { GridItemSpan(maxLineSpan) }) {
+                    Box(Modifier.fillMaxWidth().height(206.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 3.dp)
+                    }
+                }
+                state.items.isEmpty() -> item(span = { GridItemSpan(maxLineSpan) }) {
+                    if (state.query.isNotBlank() || state.filter != MediaFilter.All) {
+                        EmptyCard("没有匹配的媒体", "试试其他关键词或筛选条件。", Glyph.Search)
+                    } else {
+                        EmptyCard("还没有媒体", "从系统相册导入图片和视频，加密保存在本机。", Glyph.Image)
+                    }
+                }
+                else -> items(state.items, key = { it.id }) { entry ->
+                    MediaTile(entry, model, onOpen = { model.open(entry) }, onRemove = { onRemove(entry) })
+                }
+            }
+        }
+
+        if (!keyboard) {
+            Surface(
+                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 19.dp),
+                shape = CircleShape,
+                color = colors.surface.copy(alpha = 0.96f),
+                shadowElevation = 9.dp,
+            ) {
+                Button(
+                    onClick = { sources = true },
+                    enabled = state.busy == null && !state.loading && !state.loadFailed,
+                    modifier = Modifier.padding(6.dp).height(50.dp).widthIn(min = 156.dp),
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 22.dp),
+                    colors = ButtonDefaults.buttonColors(disabledContainerColor = colors.surfaceContainerHigh),
+                ) {
+                    if (state.busy == null) {
+                        Mark(Glyph.Add, MaterialTheme.colorScheme.onPrimary, 20.dp)
+                    } else {
+                        CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
+                    }
+                    Spacer(Modifier.width(9.dp))
+                    Text(state.busy ?: "添加媒体", style = MaterialTheme.typography.labelLarge)
+                }
+                DropdownMenu(
+                    expanded = sources,
+                    onDismissRequest = { sources = false },
+                    shape = RoundedCornerShape(20.dp),
+                    containerColor = colors.surface,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("从相册添加") },
+                        leadingIcon = { Mark(Glyph.Image, colors.primary, 20.dp) },
+                        onClick = { sources = false; onAddPhotos() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("从文件添加") },
+                        leadingIcon = { Mark(Glyph.Folder, colors.primary, 20.dp) },
+                        onClick = { sources = false; onAddFiles() },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryHeader(state: LibraryState, onQuery: (String) -> Unit, onFilter: (MediaFilter) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val focus = LocalFocusManager.current
+    val context = LocalContext.current
+    Column(Modifier.padding(bottom = 4.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Column {
+                Text("媒体库", style = MaterialTheme.typography.headlineLarge)
+                Text(
+                    "${state.count} 项 · ${Formatter.formatShortFileSize(context, state.bytes)}",
+                    modifier = Modifier.padding(top = 4.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+            Surface(shape = CircleShape, color = colors.primaryContainer) {
+                Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Mark(Glyph.Lock, colors.onPrimaryContainer, 14.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("仅本机", color = colors.onPrimaryContainer, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+        Spacer(Modifier.height(22.dp))
+        TextField(
+            value = state.query,
+            onValueChange = onQuery,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            shape = RoundedCornerShape(20.dp),
+            textStyle = MaterialTheme.typography.bodyMedium,
+            placeholder = { Text("搜索文件名", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant) },
+            leadingIcon = { Mark(Glyph.Search, colors.onSurfaceVariant, 19.dp) },
+            trailingIcon = if (state.query.isBlank()) null else {{
+                IconButton(onClick = { onQuery("") }) { Mark(Glyph.Close, colors.onSurfaceVariant, 18.dp, "清除搜索") }
+            }},
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = colors.surface, unfocusedContainerColor = colors.surface,
+                focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+            ),
+        )
+        Spacer(Modifier.height(16.dp))
+        Row(
+            Modifier.fillMaxWidth().clip(CircleShape).background(colors.surfaceContainer)
+                .padding(4.dp).selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            MediaFilter.entries.forEach { filter ->
+                val selected = state.filter == filter
+                Box(
+                    Modifier.weight(1f).height(42.dp).clip(CircleShape)
+                        .background(if (selected) colors.surface else Color.Transparent)
+                        .selectable(selected, role = Role.Tab, onClick = { onFilter(filter) }),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(filter.label, color = if (selected) colors.primary else colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyCard(title: String, detail: String, glyph: Glyph, action: @Composable () -> Unit = {}) {
+    val colors = MaterialTheme.colorScheme
+    Surface(color = colors.surface, shape = RoundedCornerShape(28.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(horizontal = 22.dp, vertical = 36.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(
+                Modifier.size(76.dp).clip(RoundedCornerShape(26.dp)).background(
+                    Brush.linearGradient(listOf(colors.primaryContainer, colors.surfaceContainer)),
+                ),
+                contentAlignment = Alignment.Center,
+            ) { Mark(glyph, colors.primary, 32.dp) }
+            Spacer(Modifier.height(18.dp))
+            Text(title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+            if (detail.isNotBlank()) {
+                Text(detail, Modifier.padding(top = 6.dp), color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+            }
+            action()
+        }
+    }
+}
+
+@Composable
+private fun MediaTile(entry: MediaEntry, model: LibraryViewModel, onOpen: () -> Unit, onRemove: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val bitmap by produceState<Bitmap?>(null, entry.id, entry.thumbnail) { value = model.thumbnail(entry) }
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = colors.surface,
+        modifier = Modifier.clip(RoundedCornerShape(22.dp)).combinedClickable(
+            role = Role.Button, onClickLabel = "预览", onLongClickLabel = "删除", onClick = onOpen, onLongClick = onRemove,
+        ),
+    ) {
+        Column {
+            Box(Modifier.fillMaxWidth().aspectRatio(1.18f).background(colors.primaryContainer)) {
+                val image = bitmap
+                if (image != null) {
+                    Image(image.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                } else {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Mark(if (entry.video) Glyph.Video else Glyph.Image, colors.onPrimaryContainer, 31.dp)
+                    }
+                }
+                if (entry.video) {
+                    Surface(
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp),
+                        shape = CircleShape, color = Color(0xBB121624),
+                    ) {
+                        Row(Modifier.padding(horizontal = 7.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Mark(Glyph.Play, Color.White, 12.dp)
+                            if (entry.duration > 0) {
+                                Spacer(Modifier.width(4.dp))
+                                Text(durationLabel(entry.duration), color = Color.White, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+            Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 11.dp)) {
+                Text(entry.name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(Formatter.formatShortFileSize(context, entry.bytes), Modifier.padding(top = 2.dp),
+                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}
+
+private fun durationLabel(ms: Long): String {
+    val seconds = ms / 1000
+    return if (seconds >= 3600) {
+        String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    } else {
+        String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+internal enum class Glyph { Add, Search, Image, Video, Play, Lock, Close, Back, Trash, Folder }
+
+@Composable
+internal fun Mark(glyph: Glyph, color: Color, size: Dp, description: String? = null) {
+    val semantics = if (description == null) Modifier else Modifier.semantics { contentDescription = description }
+    Canvas(Modifier.size(size).then(semantics)) {
+        scale(this.size.width / 24f, this.size.height / 24f, pivot = Offset.Zero) {
+            val stroke = Stroke(1.75f, cap = StrokeCap.Round)
+            fun line(x: Float, y: Float, endX: Float, endY: Float) =
+                drawLine(color, Offset(x, y), Offset(endX, endY), 1.75f, StrokeCap.Round)
+            when (glyph) {
+                Glyph.Add -> { line(12f, 5f, 12f, 19f); line(5f, 12f, 19f, 12f) }
+                Glyph.Search -> {
+                    drawCircle(color, 5.8f, Offset(10.5f, 10.5f), style = stroke)
+                    line(15f, 15f, 20f, 20f)
+                }
+                Glyph.Image -> {
+                    drawRoundRect(color, Offset(3f, 4f), Size(18f, 16f), CornerRadius(4f), style = stroke)
+                    drawCircle(color, 1.5f, Offset(8.3f, 9f))
+                    line(4f, 17f, 10f, 13f)
+                    line(10f, 13f, 13f, 16f)
+                    line(13f, 16f, 17f, 12f)
+                    line(17f, 12f, 20f, 15f)
+                }
+                Glyph.Video -> {
+                    drawRoundRect(color, Offset(2.8f, 5f), Size(18.4f, 14f), CornerRadius(4f), style = stroke)
+                    drawPath(Path().apply { moveTo(10f, 9f); lineTo(15.8f, 12f); lineTo(10f, 15f); close() }, color)
+                }
+                Glyph.Play -> drawPath(Path().apply { moveTo(7f, 4f); lineTo(20f, 12f); lineTo(7f, 20f); close() }, color)
+                Glyph.Lock -> {
+                    drawRoundRect(color, Offset(5f, 10f), Size(14f, 10f), CornerRadius(2.5f), style = stroke)
+                    drawArc(color, 180f, 180f, false, Offset(8f, 4f), Size(8f, 8f), style = stroke)
+                    line(8f, 8f, 8f, 10f); line(16f, 8f, 16f, 10f); line(12f, 14f, 12f, 16f)
+                }
+                Glyph.Close -> { line(6f, 6f, 18f, 18f); line(18f, 6f, 6f, 18f) }
+                Glyph.Back -> { line(5f, 12f, 19f, 12f); line(5f, 12f, 11f, 6f); line(5f, 12f, 11f, 18f) }
+                Glyph.Trash -> {
+                    drawRoundRect(color, Offset(6.5f, 7.5f), Size(11f, 13f), CornerRadius(2f), style = stroke)
+                    line(4.5f, 7.5f, 19.5f, 7.5f); line(9.5f, 4.5f, 14.5f, 4.5f)
+                    line(10f, 11f, 10f, 17f); line(14f, 11f, 14f, 17f)
+                }
+                Glyph.Folder -> drawPath(Path().apply {
+                    moveTo(4f, 5f)
+                    lineTo(9f, 5f)
+                    lineTo(11f, 7.5f)
+                    lineTo(19f, 7.5f)
+                    quadraticTo(21f, 7.5f, 21f, 9.5f)
+                    lineTo(21f, 17.5f)
+                    quadraticTo(21f, 19.5f, 19f, 19.5f)
+                    lineTo(5f, 19.5f)
+                    quadraticTo(3f, 19.5f, 3f, 17.5f)
+                    lineTo(3f, 6.5f)
+                    quadraticTo(3f, 5f, 4f, 5f)
+                    close()
+                }, color, style = stroke)
+            }
+        }
+    }
+}

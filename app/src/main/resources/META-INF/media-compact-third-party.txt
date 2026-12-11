@@ -1,0 +1,22 @@
+Media Compact includes open-source components distributed under Apache License 2.0.
+
+AndroidX, Jetpack Compose, and Media3
+Copyright The Android Open Source Project
+https://android.googlesource.com/platform/frameworks/support/
+https://github.com/androidx/media
+
+Tink
+Copyright Google LLC
+https://github.com/tink-crypto/tink-java
+
+Kotlin and kotlinx.coroutines
+Copyright JetBrains s.r.o. and contributors
+https://github.com/JetBrains/kotlin
+https://github.com/Kotlin/kotlinx.coroutines
+
+Gson and Error Prone Annotations
+Copyright Google LLC
+https://github.com/google/gson
+https://github.com/google/error-prone
+
+The Apache License 2.0 text is included in media-compact-apache-2.0.txt.

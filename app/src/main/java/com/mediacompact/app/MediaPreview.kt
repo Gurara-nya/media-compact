@@ -61,9 +61,10 @@ internal fun MediaPreview(
     onMove: () -> Unit,
     onRemove: () -> Unit,
     onExport: () -> Unit,
+    onEditTags: () -> Unit,
 ) {
     if (entry.video) {
-        VideoPreview(entry, model, onClose, onMove, onRemove, onExport)
+        VideoPreview(entry, model, onClose, onMove, onRemove, onExport, onEditTags)
         return
     }
     BackHandler(onBack = onClose)
@@ -73,12 +74,12 @@ internal fun MediaPreview(
     ) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onClose) { Mark(Glyph.Back, Color.White, 23.dp, "返回媒体库") }
-            Text(
-                entry.name, modifier = Modifier.weight(1f).padding(horizontal = 6.dp),
-                color = Color.White, style = MaterialTheme.typography.titleMedium,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-            MediaActions(onMove, onExport, onRemove)
+            Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
+                Text(entry.name, color = Color.White, style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                TagLine(entry.tags, Color(0xFFD2C7F8))
+            }
+            MediaActions(entry, { model.toggleMarked(entry) }, onEditTags, onMove, onExport, onRemove)
         }
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             PicturePreview(entry, model)
@@ -87,7 +88,15 @@ internal fun MediaPreview(
 }
 
 @Composable
-internal fun MediaActions(onMove: () -> Unit, onExport: () -> Unit, onRemove: () -> Unit, onMenuChange: (Boolean) -> Unit = {}) {
+internal fun MediaActions(
+    entry: MediaEntry,
+    onMark: () -> Unit,
+    onEditTags: () -> Unit,
+    onMove: () -> Unit,
+    onExport: () -> Unit,
+    onRemove: () -> Unit,
+    onMenuChange: (Boolean) -> Unit = {},
+) {
     var expanded by remember { mutableStateOf(false) }
     fun setMenu(visible: Boolean) {
         expanded = visible
@@ -96,6 +105,12 @@ internal fun MediaActions(onMove: () -> Unit, onExport: () -> Unit, onRemove: ()
     Box {
         IconButton(onClick = { setMenu(true) }) { Mark(Glyph.More, Color.White, 23.dp, "媒体操作") }
         DropdownMenu(expanded, { setMenu(false) }) {
+            DropdownMenuItem(text = { Text(if (entry.marked) "取消文件标记" else "标记文件") },
+                leadingIcon = { Mark(Glyph.Bookmark, MaterialTheme.colorScheme.onSurfaceVariant, 21.dp) },
+                onClick = { setMenu(false); onMark() })
+            DropdownMenuItem(text = { Text("编辑标签") },
+                leadingIcon = { Mark(Glyph.Tag, MaterialTheme.colorScheme.onSurfaceVariant, 21.dp) },
+                onClick = { setMenu(false); onEditTags() })
             DropdownMenuItem(text = { Text("移出原件") },
                 leadingIcon = { Mark(Glyph.Folder, MaterialTheme.colorScheme.onSurfaceVariant, 21.dp) },
                 onClick = { setMenu(false); onMove() })

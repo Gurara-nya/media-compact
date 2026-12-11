@@ -115,6 +115,7 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
     val context = LocalContext.current
     var destination by rememberSaveable { mutableStateOf(LibraryDestination.Gallery) }
     var remove by remember { mutableStateOf<MediaEntry?>(null) }
+    var tagsFor by rememberSaveable { mutableStateOf<String?>(null) }
     var createBackup by remember { mutableStateOf(false) }
     var restoreUri by rememberSaveable { mutableStateOf<String?>(null) }
     val snackbar = remember { SnackbarHostState() }
@@ -164,6 +165,7 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
                 onClose = { model.open(null) },
                 onRemove = { remove = opened },
                 onMove = { model.prepareSourceRemoval(opened.id) },
+                onEditTags = { tagsFor = opened.id },
                 onExport = {
                     if (state.busy == null) exportPicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
@@ -207,6 +209,10 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
             modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
                 .padding(start = 16.dp, end = 16.dp, bottom = if (destination == LibraryDestination.Gallery) 86.dp else 16.dp),
         )
+    }
+
+    state.opened?.takeIf { it.id == tagsFor }?.let { entry ->
+        EditMediaTags(entry, state.catalogTags, onDismiss = { tagsFor = null }, onSave = { model.saveTags(entry, it) })
     }
 
     remove?.let { entry ->
@@ -377,7 +383,7 @@ private fun Gallery(
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val colors = MaterialTheme.colorScheme
 
-    LaunchedEffect(state.filter, state.query) { grid.scrollToItem(0) }
+    LaunchedEffect(state.filter, state.query, state.markedOnly, state.selectedTag?.key) { grid.scrollToItem(0) }
     LaunchedEffect(state.items.size, state.count, state.loading) {
         if (!state.loading && state.items.isNotEmpty() && state.items.size < state.count) {
             snapshotFlow { grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }.collect { index ->
@@ -399,7 +405,7 @@ private fun Gallery(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
-                LibraryHeader(state, model::query, model::filter, onSettings)
+                LibraryHeader(state, model, onSettings)
             }
             when {
                 state.loadFailed -> item(span = { GridItemSpan(maxLineSpan) }) {
@@ -413,7 +419,7 @@ private fun Gallery(
                     }
                 }
                 state.items.isEmpty() -> item(span = { GridItemSpan(maxLineSpan) }) {
-                    if (state.query.isNotBlank() || state.filter != MediaFilter.All) {
+                    if (state.query.isNotBlank() || state.filter != MediaFilter.All || state.markedOnly || state.selectedTag != null) {
                         EmptyCard("没有匹配的媒体", "试试其他关键词或筛选条件。", Glyph.Search)
                     } else {
                         EmptyCard("还没有媒体", "添加本机的图片和视频，加密保存在媒体库。", Glyph.Image)
@@ -454,7 +460,7 @@ private fun Gallery(
 }
 
 @Composable
-private fun LibraryHeader(state: LibraryState, onQuery: (String) -> Unit, onFilter: (MediaFilter) -> Unit, onSettings: () -> Unit) {
+private fun LibraryHeader(state: LibraryState, model: LibraryViewModel, onSettings: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val focus = LocalFocusManager.current
     val context = LocalContext.current
@@ -480,15 +486,15 @@ private fun LibraryHeader(state: LibraryState, onQuery: (String) -> Unit, onFilt
         Spacer(Modifier.height(22.dp))
         TextField(
             value = state.query,
-            onValueChange = onQuery,
+            onValueChange = model::query,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
             shape = RoundedCornerShape(20.dp),
             textStyle = MaterialTheme.typography.bodyMedium,
-            placeholder = { Text("搜索文件名", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant) },
+            placeholder = { Text("搜索文件名或标签", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant) },
             leadingIcon = { Mark(Glyph.Search, colors.onSurfaceVariant, 19.dp) },
             trailingIcon = if (state.query.isBlank()) null else {{
-                IconButton(onClick = { onQuery("") }) { Mark(Glyph.Close, colors.onSurfaceVariant, 18.dp, "清除搜索") }
+                IconButton(onClick = { model.query("") }) { Mark(Glyph.Close, colors.onSurfaceVariant, 18.dp, "清除搜索") }
             }},
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
@@ -508,7 +514,7 @@ private fun LibraryHeader(state: LibraryState, onQuery: (String) -> Unit, onFilt
                 Box(
                     Modifier.weight(1f).height(42.dp).clip(CircleShape)
                         .background(if (selected) colors.surface else Color.Transparent)
-                        .selectable(selected, role = Role.Tab, onClick = { onFilter(filter) }),
+                        .selectable(selected, role = Role.Tab, onClick = { model.filter(filter) }),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(filter.label, color = if (selected) colors.primary else colors.onSurfaceVariant,
@@ -516,6 +522,8 @@ private fun LibraryHeader(state: LibraryState, onQuery: (String) -> Unit, onFilt
                 }
             }
         }
+        Spacer(Modifier.height(6.dp))
+        LabelFilters(state, model)
     }
 }
 
@@ -577,9 +585,15 @@ private fun MediaTile(entry: MediaEntry, model: LibraryViewModel, onOpen: () -> 
                         }
                     }
                 }
+                if (entry.marked) {
+                    Surface(modifier = Modifier.align(Alignment.TopStart).padding(8.dp), shape = CircleShape, color = Color(0xBB121624)) {
+                        Box(Modifier.padding(6.dp)) { Mark(Glyph.Bookmark, Color(0xFFE2D5FF), 16.dp, "已标记文件") }
+                    }
+                }
             }
             Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 11.dp)) {
                 Text(entry.name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                TagLine(entry.tags, colors.primary, Modifier.padding(top = 2.dp))
                 Text(Formatter.formatShortFileSize(context, entry.bytes), Modifier.padding(top = 2.dp),
                     color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
             }
@@ -597,7 +611,7 @@ internal fun durationLabel(ms: Long): String {
 }
 
 internal enum class Glyph {
-    Add, Search, Image, Video, Play, Settings, Close, Back, Trash, Folder, Export, More,
+    Add, Search, Image, Video, Play, Settings, Close, Back, Trash, Folder, Export, More, Bookmark, Tag, Edit,
     Pause, Rewind, Forward, Previous, Next, Muted, Sound, Display, Fullscreen, ExitFullscreen,
 }
 
@@ -676,6 +690,32 @@ internal fun Mark(glyph: Glyph, color: Color, size: Dp, description: String? = n
                     drawCircle(color, 1.65f, Offset(5.5f, 12f))
                     drawCircle(color, 1.65f, Offset(12f, 12f))
                     drawCircle(color, 1.65f, Offset(18.5f, 12f))
+                }
+                Glyph.Bookmark -> drawPath(Path().apply {
+                    moveTo(6f, 4f)
+                    lineTo(18f, 4f)
+                    lineTo(18f, 20f)
+                    lineTo(12f, 16f)
+                    lineTo(6f, 20f)
+                    close()
+                }, color, style = stroke)
+                Glyph.Tag -> {
+                    drawPath(Path().apply {
+                        moveTo(3.8f, 4.5f)
+                        lineTo(12.3f, 4.5f)
+                        lineTo(20.5f, 12.7f)
+                        lineTo(12.7f, 20.5f)
+                        lineTo(3.8f, 11.6f)
+                        close()
+                    }, color, style = stroke)
+                    drawCircle(color, 1.3f, Offset(8f, 8.6f))
+                }
+                Glyph.Edit -> {
+                    line(5f, 19f, 8.8f, 19f)
+                    line(5f, 19f, 5f, 15.2f)
+                    line(5f, 15.2f, 15.5f, 4.7f)
+                    line(8.8f, 19f, 19.3f, 8.5f)
+                    line(15.5f, 4.7f, 19.3f, 8.5f)
                 }
                 Glyph.Pause -> {
                     drawRoundRect(color, Offset(5.4f, 4.2f), Size(4.5f, 15.6f), CornerRadius(1.2f))

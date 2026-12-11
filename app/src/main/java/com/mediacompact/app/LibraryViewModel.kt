@@ -21,6 +21,9 @@ import kotlinx.coroutines.withContext
 internal data class LibraryState(
     val filter: MediaFilter = MediaFilter.All,
     val query: String = "",
+    val markedOnly: Boolean = false,
+    val selectedTag: MediaTag? = null,
+    val catalogTags: List<MediaTag> = emptyList(),
     val items: List<MediaEntry> = emptyList(),
     val count: Int = 0,
     val bytes: Long = 0,
@@ -87,6 +90,17 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         refresh()
     }
 
+    fun filterTag(tag: MediaTag?) {
+        if (tag?.key == state.value.selectedTag?.key) return
+        mutableState.update { it.copy(selectedTag = tag) }
+        refresh()
+    }
+
+    fun filterMarked() {
+        mutableState.update { it.copy(markedOnly = !it.markedOnly) }
+        refresh()
+    }
+
     fun refresh(debounce: Boolean = false) {
         pageJob?.cancel()
         mutableState.update { it.copy(loading = true, loadFailed = false) }
@@ -94,12 +108,17 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         pageJob = viewModelScope.launch {
             try {
                 if (debounce) delay(160)
-                val result = withContext(Dispatchers.IO) {
+                val (result, tags, activeTag) = withContext(Dispatchers.IO) {
                     prepareCatalog()
-                    library.page(selected.filter, selected.query, 0, PAGE_SIZE, count = true)
+                    val tags = library.tags()
+                    val activeTag = tags.firstOrNull { it.key == selected.selectedTag?.key }
+                    val result = library.page(selected.filter, selected.query, 0, PAGE_SIZE, count = true,
+                        tag = activeTag?.key, markedOnly = selected.markedOnly)
+                    Triple(result, tags, activeTag)
                 }
                 mutableState.update {
-                    it.copy(items = result.entries, count = result.total, bytes = result.bytes, loading = false)
+                    it.copy(items = result.entries, count = result.total, bytes = result.bytes, loading = false,
+                        catalogTags = tags, selectedTag = activeTag)
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -115,7 +134,8 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         pageJob = viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    library.page(current.filter, current.query, current.items.size, PAGE_SIZE, count = false)
+                    library.page(current.filter, current.query, current.items.size, PAGE_SIZE, count = false,
+                        tag = current.selectedTag?.key, markedOnly = current.markedOnly)
                 }
                 mutableState.update { it.copy(items = it.items + result.entries) }
             } catch (error: CancellationException) {
@@ -163,6 +183,82 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     }
 
     fun open(entry: MediaEntry?) = mutableState.update { it.copy(opened = entry) }
+
+    fun toggleMarked(entry: MediaEntry) = editLabels(entry, marked = !entry.marked)
+
+    fun saveTags(entry: MediaEntry, tags: List<MediaTag>) = editLabels(entry, tags = tags)
+
+    private fun editLabels(entry: MediaEntry, marked: Boolean? = null, tags: List<MediaTag>? = null): Boolean {
+        if (writeJob?.isActive == true) {
+            notify("文件操作完成后即可修改标记和标签")
+            return false
+        }
+        pageJob?.cancel()
+        writeJob = viewModelScope.launch {
+            try {
+                val edited = withContext(Dispatchers.IO) { library.updateLabels(entry.id, marked, tags) }
+                val message = when (marked) {
+                    true -> "已标记文件"
+                    false -> "已取消文件标记"
+                    null -> "标签已保存"
+                }
+                mutableState.update { current ->
+                    current.copy(opened = current.opened?.let { if (it.id == edited.id) edited else it },
+                        items = current.items.map { if (it.id == edited.id) edited else it },
+                        message = message, batchMoveIds = emptyList())
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                notify("无法保存标记或标签")
+            }
+            refresh()
+        }
+        return true
+    }
+
+    fun saveTimeMarker(
+        entry: MediaEntry,
+        marker: TimeMarker?,
+        timeMs: Long,
+        label: String,
+        onUpdated: (List<TimeMarker>) -> Unit,
+    ): Boolean = editVideoMarkers(entry, if (marker == null) "已添加时间标记" else "已更新时间标记", onUpdated) {
+        if (marker == null) library.addVideoMarker(entry.id, timeMs, label)
+        else library.renameVideoMarker(entry.id, marker.id, label)
+    }
+
+    fun deleteTimeMarker(entry: MediaEntry, marker: TimeMarker, onUpdated: (List<TimeMarker>) -> Unit): Boolean =
+        editVideoMarkers(entry, "已删除时间标记", onUpdated) { library.deleteVideoMarker(entry.id, marker.id) }
+
+    private fun editVideoMarkers(
+        entry: MediaEntry,
+        message: String,
+        onUpdated: (List<TimeMarker>) -> Unit,
+        edit: () -> Unit,
+    ): Boolean {
+        if (writeJob?.isActive == true) {
+            notify("文件操作完成后即可修改时间标记")
+            return false
+        }
+        writeJob = viewModelScope.launch {
+            try {
+                val markers = withContext(Dispatchers.IO) {
+                    edit()
+                    library.videoMarkers(entry.id)
+                }
+                if (state.value.opened?.id == entry.id) {
+                    onUpdated(markers)
+                    notify(message)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                notify("无法更新这段视频的时间标记")
+            }
+        }
+        return true
+    }
 
     suspend fun videoStart(entry: MediaEntry): VideoStart {
         val info = try {

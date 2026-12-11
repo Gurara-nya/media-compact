@@ -18,6 +18,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.SecureRandom
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -25,7 +26,8 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 internal object VaultBackup {
-    private val magic = "MCVAULT1".encodeToByteArray()
+    private val legacyMagic = "MCVAULT1".encodeToByteArray()
+    private val magic = "MCVAULT2".encodeToByteArray()
     private const val SALT_SIZE = 16
     private const val MAX_KEYSET = 64 * 1024
     private const val MAX_STRING = 64 * 1024
@@ -35,6 +37,7 @@ internal object VaultBackup {
         destination: OutputStream,
         password: CharArray,
         media: List<MediaEntry>,
+        markers: (MediaEntry) -> List<TimeMarker>,
         open: (MediaEntry) -> InputStream,
     ) {
         require(media.size <= MAX_RECORDS)
@@ -57,6 +60,7 @@ internal object VaultBackup {
                     output.writeString(item.name)
                     output.writeString(item.mime)
                     output.writeLong(item.bytes)
+                    output.writeAnnotations(MediaAnnotations(item.marked, item.tags, markers(item)))
                     open(item).use { input ->
                         var remaining = item.bytes
                         while (remaining > 0) {
@@ -73,13 +77,19 @@ internal object VaultBackup {
         }
     }
 
-    suspend fun read(source: InputStream, password: CharArray, restore: suspend (String, String, InputStream) -> Unit) {
+    suspend fun read(
+        source: InputStream,
+        password: CharArray,
+        restore: suspend (String, String, MediaAnnotations, InputStream) -> Unit,
+    ) {
         StreamingAeadConfig.register()
         val coroutine = currentCoroutineContext()
         DataInputStream(BufferedInputStream(source)).use { outer ->
-            if (!outer.readField(magic.size).contentEquals(magic)) throw IOException("Unrecognized media backup")
+            val signature = outer.readField(magic.size)
+            val legacy = signature.contentEquals(legacyMagic)
+            if (!legacy && !signature.contentEquals(magic)) throw IOException("Unrecognized media backup")
             val salt = outer.readField(SALT_SIZE)
-            val context = magic + salt
+            val context = signature + salt
             val keyLength = outer.readInt()
             if (keyLength !in 1..MAX_KEYSET) throw IOException("Invalid backup keyset length")
             val keyset = TinkProtoKeysetFormat.parseEncryptedKeyset(outer.readField(keyLength), passwordAead(password, salt), context)
@@ -95,11 +105,50 @@ internal object VaultBackup {
                     if (bytes <= 0 || !(mime.startsWith("image/") || mime.startsWith("video/"))) {
                         throw IOException("Invalid media record")
                     }
-                    restore(name, mime, RecordInput(input, bytes))
+                    val annotations = if (legacy) MediaAnnotations() else input.readAnnotations(mime.startsWith("video/"))
+                    restore(name, mime, annotations, RecordInput(input, bytes))
                 }
                 if (input.read() != -1) throw IOException("Unexpected data at the end of the backup")
             }
         }
+    }
+
+    private fun DataOutputStream.writeAnnotations(annotations: MediaAnnotations) {
+        if (annotations.tags.size > MAX_RECORDS || annotations.markers.size > MAX_RECORDS) {
+            throw IOException("Too many media annotations")
+        }
+        writeBoolean(annotations.marked)
+        writeInt(annotations.tags.size)
+        annotations.tags.forEach { writeString(it.name) }
+        writeInt(annotations.markers.size)
+        annotations.markers.forEach { marker ->
+            writeLong(marker.timeMs)
+            writeString(marker.label)
+        }
+    }
+
+    private suspend fun DataInputStream.readAnnotations(video: Boolean): MediaAnnotations {
+        val coroutine = currentCoroutineContext()
+        val marked = readBoolean()
+        val tagCount = readInt()
+        if (tagCount !in 0..MAX_RECORDS) throw IOException("Invalid tag count")
+        val tags = buildList {
+            repeat(tagCount) {
+                coroutine.ensureActive()
+                add(mediaTag(readString()) ?: throw IOException("Invalid media tag"))
+            }
+        }
+        val markerCount = readInt()
+        if (markerCount !in 0..MAX_RECORDS || (!video && markerCount != 0)) throw IOException("Invalid marker count")
+        val markers = buildList {
+            repeat(markerCount) {
+                coroutine.ensureActive()
+                val time = readLong()
+                if (time < 0) throw IOException("Invalid marker position")
+                add(TimeMarker(UUID.randomUUID().toString(), time, readString()))
+            }
+        }
+        return MediaAnnotations(marked, tags, markers)
     }
 
     private fun DataOutputStream.writeString(value: String) {

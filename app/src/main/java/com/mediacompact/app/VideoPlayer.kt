@@ -6,6 +6,7 @@ import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.annotation.OptIn
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -53,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
@@ -97,6 +99,7 @@ internal fun VideoPreview(
     onMove: () -> Unit,
     onRemove: () -> Unit,
     onExport: () -> Unit,
+    onEditTags: () -> Unit,
 ) {
     val activity = LocalActivity.current
     var fullScreen by rememberSaveable { mutableStateOf(false) }
@@ -128,7 +131,7 @@ internal fun VideoPreview(
         if (ready == null) {
             Box(Modifier.fillMaxSize().background(Color.Black)) {
                 CircularProgressIndicator(Modifier.align(Alignment.Center).size(30.dp), color = PlayerAccent, strokeWidth = 3.dp)
-                VideoHeader(entry, fullScreen, ::back, onMove, onRemove, onExport)
+                VideoHeader(entry, fullScreen, ::back, { model.toggleMarked(entry) }, onEditTags, onMove, onRemove, onExport)
             }
         } else {
             VideoSession(
@@ -149,12 +152,14 @@ internal fun VideoPreview(
                 onMove = onMove,
                 onRemove = onRemove,
                 onExport = onExport,
+                onEditTags = onEditTags,
             )
         }
     }
 }
 
 private data class VideoOptions(val speed: Float, val muted: Boolean, val fill: Boolean, val fullScreen: Boolean)
+private data class MarkerDraft(val timeMs: Long, val marker: TimeMarker? = null)
 
 private data class VideoStatus(
     val position: Long = 0,
@@ -195,6 +200,7 @@ private fun VideoSession(
     onMove: () -> Unit,
     onRemove: () -> Unit,
     onExport: () -> Unit,
+    onEditTags: () -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
     val activity = LocalActivity.current
@@ -224,12 +230,22 @@ private fun VideoSession(
     var dragStart by remember(player) { mutableLongStateOf(0L) }
     var dragDistance by remember(player) { mutableFloatStateOf(0f) }
     var dragPosition by remember(player) { mutableStateOf<Long?>(null) }
+    var markers by remember(player) { mutableStateOf(start.markers) }
+    var markerList by remember(player) { mutableStateOf(false) }
+    var markerDraft by remember(player) { mutableStateOf<MarkerDraft?>(null) }
     var lastSaved by remember(player) { mutableLongStateOf(start.positionMs) }
     var jumpHint by remember(player) { mutableStateOf(0) }
 
     fun reveal() {
         controls = true
         interaction++
+    }
+
+    fun addMarker() {
+        val timeMs = player.currentPosition.coerceAtLeast(0)
+        player.pause()
+        markerDraft = MarkerDraft(timeMs)
+        reveal()
     }
 
     fun savePosition() {
@@ -311,8 +327,9 @@ private fun VideoSession(
         }
     }
 
-    LaunchedEffect(status.playing, controls, interaction, scrub != null, dragPosition != null, speedMenu, displayMenu, mediaMenu, tracksDialog) {
-        if (status.playing && controls && scrub == null && dragPosition == null && !speedMenu && !displayMenu && !mediaMenu && !tracksDialog) {
+    val modalOpen = speedMenu || displayMenu || mediaMenu || tracksDialog || markerList || markerDraft != null
+    LaunchedEffect(status.playing, controls, interaction, scrub != null, dragPosition != null, modalOpen) {
+        if (status.playing && controls && scrub == null && dragPosition == null && !modalOpen) {
             delay(3_700)
             controls = false
         }
@@ -327,6 +344,9 @@ private fun VideoSession(
 
     val canSeek = status.seekable && status.duration > 0
     val show = !locked && (controls || !status.playing || status.failed || status.finished)
+    val markerPositions = remember(markers, status.duration) {
+        if (status.duration > 0) markers.map { fraction(it.timeMs, status.duration) }.distinct() else emptyList()
+    }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { viewContext -> PlayerView(viewContext).apply { useController = false; this.player = player } },
@@ -378,7 +398,7 @@ private fun VideoSession(
         }
 
         if (show) {
-            VideoHeader(entry, options.fullScreen, onBack, onMove, onRemove, onExport) {
+            VideoHeader(entry, options.fullScreen, onBack, { model.toggleMarked(entry) }, onEditTags, onMove, onRemove, onExport) {
                 mediaMenu = it
                 reveal()
             }
@@ -410,8 +430,12 @@ private fun VideoSession(
                 color = PlayerPanel, contentColor = PlayerText, shape = RoundedCornerShape(23.dp),
             ) {
                 Column(Modifier.padding(horizontal = 15.dp, vertical = 5.dp)) {
-                    Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text(durationLabel(position), style = MaterialTheme.typography.labelLarge)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            VideoTool(Glyph.Add, "添加时间标记", enabled = status.duration > 0 && !status.failed, onClick = ::addMarker)
+                            VideoTool(Glyph.Bookmark, "时间标记列表") { markerList = true; reveal() }
+                        }
                         Text(if (duration > 0) durationLabel(duration) else "—", color = PlayerSubtle,
                             style = MaterialTheme.typography.labelMedium)
                     }
@@ -426,7 +450,7 @@ private fun VideoSession(
                         enabled = canSeek,
                         modifier = Modifier.fillMaxWidth().height(42.dp).semantics { contentDescription = "播放进度" },
                         thumb = { Box(Modifier.size(13.dp).clip(CircleShape).background(PlayerText)) },
-                        track = { slider -> VideoTrack(slider.value, fraction(status.buffered, duration)) },
+                        track = { slider -> VideoTrack(slider.value, fraction(status.buffered, duration), markerPositions) },
                     )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         VideoTool(Glyph.Previous, "上一个视频", start.previous != null, Modifier.weight(1f)) { start.previous?.let(model::open) }
@@ -516,15 +540,44 @@ private fun VideoSession(
     }
 
     if (tracksDialog) VideoTracksDialog(player) { tracksDialog = false; reveal() }
+    val draft = markerDraft
+    if (draft != null) {
+        EditTimeMarker(draft.marker, draft.timeMs, onDismiss = { markerDraft = null; reveal() }, onSave = { label ->
+            model.saveTimeMarker(entry, draft.marker, draft.timeMs, label) { markers = it }
+        })
+    } else if (markerList) {
+        TimeMarkerList(
+            markers = markers,
+            onDismiss = { markerList = false; reveal() },
+            onAdd = ::addMarker,
+            onSeek = { marker ->
+                if (canSeek) {
+                    player.seekTo(marker.timeMs.coerceIn(0, status.duration))
+                    markerList = false
+                    reveal()
+                } else model.notify("这段视频暂时无法跳转")
+            },
+            onEdit = { marker -> markerDraft = MarkerDraft(marker.timeMs, marker) },
+            onDelete = { marker -> model.deleteTimeMarker(entry, marker) { markers = it } },
+        )
+    }
 }
 
 private fun fraction(value: Long, duration: Long) = if (duration > 0) (value.toDouble() / duration).toFloat().coerceIn(0f, 1f) else 0f
 
 @Composable
-private fun VideoTrack(position: Float, buffered: Float) {
-    Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(Color(0xFF414A60))) {
-        Box(Modifier.fillMaxWidth(buffered).height(4.dp).background(Color(0xFF68738F)))
-        Box(Modifier.fillMaxWidth(position).height(4.dp).background(PlayerAccent))
+private fun VideoTrack(position: Float, buffered: Float, markers: List<Float>) {
+    Box(Modifier.fillMaxWidth().height(12.dp), contentAlignment = Alignment.CenterStart) {
+        Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(Color(0xFF414A60))) {
+            Box(Modifier.fillMaxWidth(buffered).height(4.dp).background(Color(0xFF68738F)))
+            Box(Modifier.fillMaxWidth(position).height(4.dp).background(PlayerAccent))
+        }
+        if (markers.isNotEmpty()) Canvas(Modifier.matchParentSize()) {
+            markers.forEach { position ->
+                val x = size.width * position
+                drawLine(Color(0xFFFFCF85), Offset(x, 2.dp.toPx()), Offset(x, size.height - 2.dp.toPx()), 2.dp.toPx())
+            }
+        }
     }
 }
 
@@ -533,6 +586,8 @@ private fun VideoHeader(
     entry: MediaEntry,
     fullScreen: Boolean,
     onBack: () -> Unit,
+    onMark: () -> Unit,
+    onEditTags: () -> Unit,
     onMove: () -> Unit,
     onRemove: () -> Unit,
     onExport: () -> Unit,
@@ -545,9 +600,12 @@ private fun VideoHeader(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         IconButton(onClick = onBack) { Mark(Glyph.Back, PlayerText, 22.dp, if (fullScreen) "返回普通播放" else "返回媒体库") }
-        Text(entry.name, Modifier.weight(1f).padding(horizontal = 6.dp), color = PlayerText,
-            style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        MediaActions(onMove = onMove, onExport = onExport, onRemove = onRemove, onMenuChange = onMenuChange)
+        Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
+            Text(entry.name, color = PlayerText, style = MaterialTheme.typography.titleMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            TagLine(entry.tags, PlayerAccent)
+        }
+        MediaActions(entry, onMark, onEditTags, onMove, onExport, onRemove, onMenuChange)
     }
 }
 

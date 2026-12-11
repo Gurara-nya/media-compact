@@ -44,13 +44,20 @@ internal data class MediaEntry(
     val bytes: Long,
     val duration: Long,
     val thumbnail: Boolean,
+    val marked: Boolean = false,
+    val tags: List<MediaTag> = emptyList(),
 ) {
     val video get() = mime.startsWith("video/")
 }
 
 internal data class MediaPage(val entries: List<MediaEntry>, val total: Int, val bytes: Long)
 
-internal data class VideoStart(val positionMs: Long, val previous: MediaEntry?, val next: MediaEntry?)
+internal data class VideoStart(
+    val positionMs: Long,
+    val previous: MediaEntry?,
+    val next: MediaEntry?,
+    val markers: List<TimeMarker> = emptyList(),
+)
 
 internal data class LibraryStorage(
     val mediaBytes: Long,
@@ -83,7 +90,15 @@ internal class MediaLibrary(private val context: Context) {
         }
     }
 
-    fun page(filter: MediaFilter, query: String, offset: Int, limit: Int, count: Boolean): MediaPage {
+    fun page(
+        filter: MediaFilter,
+        query: String,
+        offset: Int,
+        limit: Int,
+        count: Boolean,
+        tag: String? = null,
+        markedOnly: Boolean = false,
+    ): MediaPage {
         val db = database.readableDatabase
         val conditions = mutableListOf("state = 'ready'")
         val args = mutableListOf<String>()
@@ -91,10 +106,20 @@ internal class MediaLibrary(private val context: Context) {
             conditions += "mime LIKE ?"
             args += it
         }
+        if (markedOnly) conditions += "marked = 1"
+        if (tag != null) {
+            conditions += "EXISTS (SELECT 1 FROM media_tags WHERE media_id = media.id AND tag_key = ?)"
+            args += tag
+        }
         val term = query.trim()
         if (term.isNotEmpty()) {
-            conditions += "name LIKE ? ESCAPE '\\'"
-            args += "%${term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"
+            val key = tagKey(term)
+            val nameFilter = "name LIKE ? ESCAPE '\\'"
+            args += likePattern(term)
+            conditions += if (key.isEmpty()) nameFilter else {
+                args += likePattern(key)
+                "($nameFilter OR EXISTS (SELECT 1 FROM media_tags WHERE media_id = media.id AND tag_key LIKE ? ESCAPE '\\'))"
+            }
         }
         val where = conditions.joinToString(" AND ")
         val summary = if (count) {
@@ -104,11 +129,104 @@ internal class MediaLibrary(private val context: Context) {
             }
         } else 0 to 0L
         val rows = db.rawQuery(
-            "SELECT id, name, mime, bytes, duration, thumbnail FROM media WHERE $where " +
+            "SELECT id, name, mime, bytes, duration, thumbnail, marked FROM media WHERE $where " +
                 "ORDER BY imported DESC, id DESC LIMIT ? OFFSET ?",
             (args + listOf(limit.toString(), offset.toString())).toTypedArray(),
         ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.entry()) } }
-        return MediaPage(rows, summary.first, summary.second)
+        return MediaPage(withTags(db, rows), summary.first, summary.second)
+    }
+
+    private fun likePattern(value: String) = "%${value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"
+
+    fun tags(): List<MediaTag> = database.readableDatabase.rawQuery(
+        "SELECT tag_key, MIN(label) FROM media_tags JOIN media ON media.id = media_tags.media_id " +
+            "WHERE media.state = 'ready' GROUP BY tag_key ORDER BY MIN(label) COLLATE NOCASE, tag_key",
+        null,
+    ).use { cursor -> buildList { while (cursor.moveToNext()) add(MediaTag(cursor.getString(0), cursor.getString(1))) } }
+
+    private fun withTags(db: SQLiteDatabase, entries: List<MediaEntry>): List<MediaEntry> {
+        val metadata = mutableMapOf<String, MutableList<MediaTag>>()
+        entries.chunked(500).forEach { group ->
+            val ids = group.map { it.id }.toTypedArray()
+            val placeholders = ids.joinToString(", ") { "?" }
+            db.rawQuery(
+                "SELECT media_id, tag_key, label FROM media_tags WHERE media_id IN ($placeholders) " +
+                    "ORDER BY media_id, label COLLATE NOCASE, tag_key",
+                ids,
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    metadata.getOrPut(cursor.getString(0)) { mutableListOf() }
+                        .add(MediaTag(cursor.getString(1), cursor.getString(2)))
+                }
+            }
+        }
+        return entries.map { entry -> entry.copy(tags = metadata[entry.id].orEmpty()) }
+    }
+
+    fun updateLabels(id: String, marked: Boolean? = null, tags: List<MediaTag>? = null): MediaEntry {
+        val db = database.writableDatabase
+        db.beginTransaction()
+        try {
+            val entry = db.rawQuery(
+                "SELECT id, name, mime, bytes, duration, thumbnail, marked FROM media WHERE id = ? AND state = 'ready'",
+                arrayOf(id),
+            ).use { if (it.moveToFirst()) it.entry() else throw IOException("Media no longer exists") }
+            writeLabels(db, id, marked, tags)
+            val updated = withTags(db, listOf(entry.copy(marked = marked ?: entry.marked))).single()
+            db.setTransactionSuccessful()
+            return updated
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun writeLabels(db: SQLiteDatabase, id: String, marked: Boolean?, tags: List<MediaTag>?) {
+        if (marked != null) {
+            db.update("media", ContentValues().apply { put("marked", if (marked) 1 else 0) }, "id = ?", arrayOf(id))
+        }
+        if (tags != null) {
+            db.delete("media_tags", "media_id = ?", arrayOf(id))
+            tags.distinctBy { it.key }.forEach { tag ->
+                db.insertOrThrow("media_tags", null, ContentValues().apply {
+                    put("media_id", id)
+                    put("tag_key", tag.key)
+                    put("label", tag.name)
+                })
+            }
+        }
+    }
+
+    fun videoMarkers(id: String): List<TimeMarker> = database.readableDatabase.rawQuery(
+        "SELECT id, time_ms, label FROM video_markers WHERE media_id = ? ORDER BY time_ms, id",
+        arrayOf(id),
+    ).use { cursor ->
+        buildList { while (cursor.moveToNext()) add(TimeMarker(cursor.getString(0), cursor.getLong(1), cursor.getString(2))) }
+    }
+
+    fun addVideoMarker(id: String, timeMs: Long, label: String) {
+        val db = database.writableDatabase
+        val ready = db.rawQuery("SELECT 1 FROM media WHERE id = ? AND state = 'ready' AND mime LIKE 'video/%'", arrayOf(id))
+            .use { it.moveToFirst() }
+        if (!ready) throw IOException("Video no longer exists")
+        insertMarker(db, id, TimeMarker(UUID.randomUUID().toString(), timeMs.coerceAtLeast(0), label.trim()))
+    }
+
+    private fun insertMarker(db: SQLiteDatabase, mediaId: String, marker: TimeMarker) {
+        db.insertOrThrow("video_markers", null, ContentValues().apply {
+            put("id", marker.id)
+            put("media_id", mediaId)
+            put("time_ms", marker.timeMs)
+            put("label", marker.label)
+        })
+    }
+
+    fun renameVideoMarker(id: String, markerId: String, label: String) {
+        database.writableDatabase.update("video_markers", ContentValues().apply { put("label", label.trim()) },
+            "media_id = ? AND id = ?", arrayOf(id, markerId))
+    }
+
+    fun deleteVideoMarker(id: String, markerId: String) {
+        database.writableDatabase.delete("video_markers", "media_id = ? AND id = ?", arrayOf(id, markerId))
     }
 
     suspend fun add(uri: Uri, grantFlags: Int = 0): String {
@@ -204,7 +322,9 @@ internal class MediaLibrary(private val context: Context) {
         val destination = resolver.openOutputStream(uri, "wt") ?: throw IOException("Unable to open backup target")
         destination.use { output ->
             val media = page(MediaFilter.All, "", 0, Int.MAX_VALUE, count = false).entries
-            VaultBackup.write(output, password, media) { crypto.input(original(it.id), it.id) }
+            VaultBackup.write(output, password, media, { if (it.video) videoMarkers(it.id) else emptyList() }) {
+                crypto.input(original(it.id), it.id)
+            }
         }
     }
 
@@ -213,7 +333,11 @@ internal class MediaLibrary(private val context: Context) {
         val staged = mutableListOf<String>()
         try {
             input.use { source ->
-                VaultBackup.read(source, password) { name, mime, payload -> staged += stage(name, mime, payload, null) }
+                VaultBackup.read(source, password) { name, mime, annotations, payload ->
+                    val id = stage(name, mime, payload, null)
+                    staged += id
+                    restoreAnnotations(id, annotations)
+                }
             }
             currentCoroutineContext().ensureActive()
             publishStaged(staged)
@@ -221,6 +345,19 @@ internal class MediaLibrary(private val context: Context) {
         } catch (error: Exception) {
             discardStaged(staged)
             throw error
+        }
+    }
+
+    private fun restoreAnnotations(id: String, annotations: MediaAnnotations) {
+        if (!annotations.marked && annotations.tags.isEmpty() && annotations.markers.isEmpty()) return
+        val db = database.writableDatabase
+        db.beginTransaction()
+        try {
+            writeLabels(db, id, annotations.marked, annotations.tags)
+            annotations.markers.forEach { insertMarker(db, id, it) }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
     }
 
@@ -376,13 +513,13 @@ internal class MediaLibrary(private val context: Context) {
             val comparison = if (newer) ">" else "<"
             val order = if (newer) "ASC" else "DESC"
             return db.rawQuery(
-                "SELECT id, name, mime, bytes, duration, thumbnail FROM media WHERE state = 'ready' AND mime LIKE 'video/%' " +
+                "SELECT id, name, mime, bytes, duration, thumbnail, marked FROM media WHERE state = 'ready' AND mime LIKE 'video/%' " +
                     "AND (imported $comparison ? OR (imported = ? AND id $comparison ?)) " +
                     "ORDER BY imported $order, id $order LIMIT 1",
                 arrayOf(record.first.toString(), record.first.toString(), entry.id),
-            ).use { if (it.moveToFirst()) it.entry() else null }
+            ).use { if (it.moveToFirst()) it.entry() else null }?.let { withTags(db, listOf(it)).single() }
         }
-        return VideoStart(record.second, adjacent(newer = true), adjacent(newer = false))
+        return VideoStart(record.second, adjacent(newer = true), adjacent(newer = false), videoMarkers(entry.id))
     }
 
     fun saveVideoPosition(id: String, positionMs: Long) {
@@ -534,7 +671,11 @@ internal class MediaLibrary(private val context: Context) {
     private fun thumbnailFile(id: String) = File(thumbnails, "$id.bin")
     private fun thumbnailPart(id: String) = File(thumbnails, "$id.part")
 
-    private fun Cursor.entry() = MediaEntry(getString(0), getString(1), getString(2), getLong(3), getLong(4), getInt(5) != 0)
+    private fun Cursor.entry(): MediaEntry {
+        val marked = getColumnIndex("marked")
+        return MediaEntry(getString(0), getString(1), getString(2), getLong(3), getLong(4), getInt(5) != 0,
+            marked = marked >= 0 && getInt(marked) != 0)
+    }
 
     private data class VideoFrame(val image: Bitmap, val duration: Long)
 
@@ -553,8 +694,12 @@ internal class MediaLibrary(private val context: Context) {
         override fun close() = input.close()
     }
 
-    private class Catalog(context: Context, file: File) : SQLiteOpenHelper(context, file.absolutePath, null, 3) {
+    private class Catalog(context: Context, file: File) : SQLiteOpenHelper(context, file.absolutePath, null, 4) {
         init { setWriteAheadLoggingEnabled(true) }
+
+        override fun onConfigure(db: SQLiteDatabase) {
+            db.setForeignKeyConstraintsEnabled(true)
+        }
 
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
@@ -562,10 +707,12 @@ internal class MediaLibrary(private val context: Context) {
                     id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL,
                     imported INTEGER NOT NULL, state TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0,
                     duration INTEGER NOT NULL DEFAULT 0, thumbnail INTEGER NOT NULL DEFAULT 0,
-                    source_uri TEXT, source_pending INTEGER NOT NULL DEFAULT 1, played_ms INTEGER NOT NULL DEFAULT 0
+                    source_uri TEXT, source_pending INTEGER NOT NULL DEFAULT 1, played_ms INTEGER NOT NULL DEFAULT 0,
+                    marked INTEGER NOT NULL DEFAULT 0
                 )""".trimIndent(),
             )
             db.execSQL("CREATE INDEX media_recent ON media(state, imported DESC, id DESC)")
+            createAnnotationTables(db)
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -574,6 +721,29 @@ internal class MediaLibrary(private val context: Context) {
                 db.execSQL("ALTER TABLE media ADD COLUMN source_pending INTEGER NOT NULL DEFAULT 1")
             }
             if (oldVersion < 3) db.execSQL("ALTER TABLE media ADD COLUMN played_ms INTEGER NOT NULL DEFAULT 0")
+            if (oldVersion < 4) {
+                db.execSQL("ALTER TABLE media ADD COLUMN marked INTEGER NOT NULL DEFAULT 0")
+                createAnnotationTables(db)
+            }
+        }
+
+        private fun createAnnotationTables(db: SQLiteDatabase) {
+            db.execSQL(
+                """CREATE TABLE media_tags (
+                    media_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+                    tag_key TEXT NOT NULL, label TEXT NOT NULL,
+                    PRIMARY KEY (media_id, tag_key)
+                )""".trimIndent(),
+            )
+            db.execSQL("CREATE INDEX media_tag_lookup ON media_tags(tag_key, media_id)")
+            db.execSQL(
+                """CREATE TABLE video_markers (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    media_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+                    time_ms INTEGER NOT NULL, label TEXT NOT NULL
+                )""".trimIndent(),
+            )
+            db.execSQL("CREATE INDEX video_marker_order ON video_markers(media_id, time_ms, id)")
         }
     }
 }

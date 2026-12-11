@@ -49,6 +49,8 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     private val mutableSettings = MutableStateFlow(SettingsState(lastBackupAt = preferences.getLong("last_backup_at", 0)))
     val settings = mutableSettings.asStateFlow()
     private val previewIo = Dispatchers.IO.limitedParallelism(3)
+    private val playbackIo = Dispatchers.IO.limitedParallelism(1)
+    private val playbackPositions = mutableMapOf<String, Long>()
     private val catalogSetup = Mutex()
     private var catalogReady = false
     private var pageJob: Job? = null
@@ -152,6 +154,24 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
 
     fun open(entry: MediaEntry?) = mutableState.update { it.copy(opened = entry) }
 
+    suspend fun videoStart(entry: MediaEntry): VideoStart {
+        val info = try {
+            withContext(playbackIo) { library.videoStart(entry) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            VideoStart(0, null, null)
+        }
+        return info.copy(positionMs = playbackPositions[entry.id] ?: info.positionMs)
+    }
+
+    fun saveVideoPosition(entry: MediaEntry, positionMs: Long) {
+        if (playbackPositions.put(entry.id, positionMs) == positionMs) return
+        viewModelScope.launch(playbackIo) {
+            runCatching { library.saveVideoPosition(entry.id, positionMs) }
+        }
+    }
+
     fun delete(entry: MediaEntry) {
         if (writeJob?.isActive == true) return
         pageJob?.cancel()
@@ -206,20 +226,41 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    fun prepareSourceRemoval(source: SourceEntry, uri: Uri) {
+    fun prepareSourceRemoval(id: String) {
         if (writeJob?.isActive == true) return
         prepareSourceJob?.cancel()
         prepareSourceJob = viewModelScope.launch {
             try {
-                val removal = withContext(Dispatchers.IO) { library.prepareSourceRemoval(source, uri) }
+                val removal = withContext(Dispatchers.IO) { library.prepareSourceRemoval(id) }
                 mutableSettings.update { it.copy(removal = removal) }
             } catch (error: CancellationException) {
                 throw error
             } catch (_: SourceMismatchException) {
                 notify("所选文件与库内副本不一致，源文件已保留")
             } catch (_: Exception) {
-                notify("这个位置无法授权删除，请选取设备里的对应源文件")
+                notify("暂时无法移出这项原件，可在设置的原件管理中查看授权")
             }
+        }
+    }
+
+    fun bindSource(id: String, uri: Uri, grantFlags: Int) {
+        if (writeJob?.isActive == true) return
+        writeJob = viewModelScope.launch {
+            mutableState.update { it.copy(busy = "正在核对原件") }
+            val message = try {
+                withContext(Dispatchers.IO) { library.bindSource(id, uri, grantFlags) }
+                "原件已绑定，可以直接移出"
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: SourceMismatchException) {
+                "所选文件与库内副本的内容不一致"
+            } catch (_: VaultVerificationException) {
+                "库内副本校验失败，无法绑定原件"
+            } catch (_: Exception) {
+                "系统未授予此文件可保留的读写权限"
+            }
+            mutableState.update { it.copy(busy = null, message = message) }
+            refreshSettings(includeSources = true)
         }
     }
 
@@ -233,7 +274,7 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
             mutableState.update { it.copy(busy = "正在校验并清理源文件") }
             val message = try {
                 withContext(Dispatchers.IO) { library.removeSource(removal) }
-                "已删除源文件"
+                "已移出原件"
             } catch (error: CancellationException) {
                 throw error
             } catch (_: SourceMismatchException) {

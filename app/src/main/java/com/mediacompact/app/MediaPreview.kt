@@ -3,7 +3,6 @@ package com.mediacompact.app
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.LocalActivity
 import androidx.annotation.OptIn
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -20,11 +19,12 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -39,27 +39,15 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.view.WindowCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.C
-import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
-import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.ui.PlayerView
 import java.io.EOFException
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -70,22 +58,16 @@ internal fun MediaPreview(
     entry: MediaEntry,
     model: LibraryViewModel,
     onClose: () -> Unit,
+    onMove: () -> Unit,
     onRemove: () -> Unit,
     onExport: () -> Unit,
 ) {
-    BackHandler(onBack = onClose)
-    val activity = LocalActivity.current
-    DisposableEffect(activity) {
-        val controller = activity?.window?.let { WindowCompat.getInsetsController(it, it.decorView) }
-        val lightStatus = controller?.isAppearanceLightStatusBars
-        val lightNavigation = controller?.isAppearanceLightNavigationBars
-        controller?.isAppearanceLightStatusBars = false
-        controller?.isAppearanceLightNavigationBars = false
-        onDispose {
-            if (lightStatus != null) controller?.isAppearanceLightStatusBars = lightStatus
-            if (lightNavigation != null) controller?.isAppearanceLightNavigationBars = lightNavigation
-        }
+    if (entry.video) {
+        VideoPreview(entry, model, onClose, onMove, onRemove, onExport)
+        return
     }
+    BackHandler(onBack = onClose)
+    PreviewSystemBars()
     Column(
         Modifier.fillMaxSize().background(Color(0xFF10121A)).windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
@@ -96,11 +78,35 @@ internal fun MediaPreview(
                 color = Color.White, style = MaterialTheme.typography.titleMedium,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            IconButton(onClick = onExport) { Mark(Glyph.Export, Color.White, 22.dp, "导出原件") }
-            IconButton(onClick = onRemove) { Mark(Glyph.Trash, Color.White, 22.dp, "删除媒体") }
+            MediaActions(onMove, onExport, onRemove)
         }
         Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            if (entry.video) VideoPreview(entry, model.library) else PicturePreview(entry, model)
+            PicturePreview(entry, model)
+        }
+    }
+}
+
+@Composable
+internal fun MediaActions(onMove: () -> Unit, onExport: () -> Unit, onRemove: () -> Unit, onMenuChange: (Boolean) -> Unit = {}) {
+    var expanded by remember { mutableStateOf(false) }
+    fun setMenu(visible: Boolean) {
+        expanded = visible
+        onMenuChange(visible)
+    }
+    Box {
+        IconButton(onClick = { setMenu(true) }) { Mark(Glyph.More, Color.White, 23.dp, "媒体操作") }
+        DropdownMenu(expanded, { setMenu(false) }) {
+            DropdownMenuItem(text = { Text("移出原件") },
+                leadingIcon = { Mark(Glyph.Folder, MaterialTheme.colorScheme.onSurfaceVariant, 21.dp) },
+                onClick = { setMenu(false); onMove() })
+            DropdownMenuItem(text = { Text("导出原件") },
+                leadingIcon = { Mark(Glyph.Export, MaterialTheme.colorScheme.onSurfaceVariant, 21.dp) },
+                onClick = { setMenu(false); onExport() })
+            DropdownMenuItem(text = { Text("从媒体库删除", color = MaterialTheme.colorScheme.error) },
+                leadingIcon = { Mark(Glyph.Trash, MaterialTheme.colorScheme.error, 21.dp) }, onClick = {
+                    setMenu(false)
+                    onRemove()
+                })
         }
     }
 }
@@ -147,47 +153,7 @@ private sealed interface ImageResult {
 }
 
 @OptIn(UnstableApi::class)
-@Composable
-private fun VideoPreview(entry: MediaEntry, library: MediaLibrary) {
-    val context = LocalContext.current
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var failure by remember(entry.id) { mutableStateOf(false) }
-    val player = remember(entry.id) {
-        ExoPlayer.Builder(context).build().apply {
-            val source = DataSource.Factory { VaultDataSource(library, entry) }
-            val media = MediaItem.Builder().setUri(Uri.fromParts("vault", entry.id, null)).setMimeType(entry.mime).build()
-            setMediaSource(ProgressiveMediaSource.Factory(source).createMediaSource(media))
-        }
-    }
-    DisposableEffect(player, lifecycle) {
-        val listener = object : Player.Listener {
-            override fun onPlayerError(error: PlaybackException) { failure = true }
-        }
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) player.pause()
-        }
-        lifecycle.addObserver(observer)
-        player.addListener(listener)
-        player.prepare()
-        player.play()
-        onDispose {
-            lifecycle.removeObserver(observer)
-            player.removeListener(listener)
-            player.release()
-        }
-    }
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        AndroidView(
-            factory = { PlayerView(it).apply { this.player = player; setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING) } },
-            modifier = Modifier.fillMaxSize(),
-            onRelease = { it.player = null },
-        )
-        if (failure) Text("无法播放这段视频", color = Color.White)
-    }
-}
-
-@OptIn(UnstableApi::class)
-private class VaultDataSource(private val library: MediaLibrary, private val entry: MediaEntry) : BaseDataSource(false) {
+internal class VaultDataSource(private val library: MediaLibrary, private val entry: MediaEntry) : BaseDataSource(false) {
     private var source: SeekableByteChannel? = null
     private var currentUri: Uri? = null
     private var remaining = 0L

@@ -6,7 +6,6 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -48,8 +47,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -114,15 +111,16 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
     var createBackup by remember { mutableStateOf(false) }
     var restoreUri by rememberSaveable { mutableStateOf<String?>(null) }
     val snackbar = remember { SnackbarHostState() }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { model.add(it) }
     val documents = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) model.add(SourceDocuments.selection(result.data), result.data?.flags ?: 0)
     }
     val sourcePicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val source = model.settings.value.sources.find { it.media.id == selectingSource }
+        val id = selectingSource
         selectingSource = null
         val uri = result.data?.data
-        if (result.resultCode == Activity.RESULT_OK && source != null && uri != null) model.prepareSourceRemoval(source, uri)
+        if (result.resultCode == Activity.RESULT_OK && id != null && uri != null) {
+            model.bindSource(id, uri, result.data?.flags ?: 0)
+        }
     }
     val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val uri = result.data?.data
@@ -157,6 +155,7 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
                 model = model,
                 onClose = { model.open(null) },
                 onRemove = { remove = opened },
+                onMove = { model.prepareSourceRemoval(opened.id) },
                 onExport = {
                     if (state.busy == null) exportPicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
@@ -183,8 +182,8 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
                 state = settings,
                 busy = state.busy,
                 onBack = { destination = LibraryDestination.Settings },
-                onUseSource = { source -> source.uri?.let { model.prepareSourceRemoval(source, it) } },
-                onChooseSource = { source ->
+                onMoveSource = { source -> model.prepareSourceRemoval(source.media.id) },
+                onBindSource = { source ->
                     selectingSource = source.media.id
                     sourcePicker.launch(SourceDocuments.picker(multiple = false))
                 },
@@ -195,8 +194,7 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
                 state = state,
                 model = model,
                 onSettings = { destination = LibraryDestination.Settings },
-                onAddPhotos = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
-                onAddFiles = { documents.launch(SourceDocuments.picker(multiple = true)) },
+                onAdd = { documents.launch(SourceDocuments.picker(multiple = true)) },
                 onRemove = { remove = it },
             )
         }
@@ -227,16 +225,16 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
         AlertDialog(
             onDismissRequest = model::dismissSourceRemoval,
             shape = RoundedCornerShape(30.dp),
-            title = { Text("删除源文件？") },
+            title = { Text("移出原件？") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("「${removal.sourceName}」将从系统存储删除。应用会先校验它与库内副本的完整内容，删除后可能无法恢复。")
+                    Text("应用会先核对「${removal.sourceName}」和库内副本，再从系统存储删除这份原件。系统删除可能无法恢复。")
                     Text(lastBackupLabel(settings.lastBackupAt), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             },
             confirmButton = {
                 TextButton(enabled = state.busy == null, onClick = { model.removeSource(removal) }) {
-                    Text("确认删除", color = MaterialTheme.colorScheme.error)
+                    Text("确认移出", color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = { TextButton(onClick = model::dismissSourceRemoval) { Text("取消") } },
@@ -305,14 +303,12 @@ private fun Gallery(
     state: LibraryState,
     model: LibraryViewModel,
     onSettings: () -> Unit,
-    onAddPhotos: () -> Unit,
-    onAddFiles: () -> Unit,
+    onAdd: () -> Unit,
     onRemove: (MediaEntry) -> Unit,
 ) {
     val grid = rememberLazyGridState()
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val colors = MaterialTheme.colorScheme
-    var sources by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.filter, state.query) { grid.scrollToItem(0) }
     LaunchedEffect(state.items.size, state.count, state.loading) {
@@ -353,7 +349,7 @@ private fun Gallery(
                     if (state.query.isNotBlank() || state.filter != MediaFilter.All) {
                         EmptyCard("没有匹配的媒体", "试试其他关键词或筛选条件。", Glyph.Search)
                     } else {
-                        EmptyCard("还没有媒体", "从系统相册导入图片和视频，加密保存在本机。", Glyph.Image)
+                        EmptyCard("还没有媒体", "添加本机的图片和视频，加密保存在媒体库。", Glyph.Image)
                     }
                 }
                 else -> items(state.items, key = { it.id }) { entry ->
@@ -370,7 +366,7 @@ private fun Gallery(
                 shadowElevation = 9.dp,
             ) {
                 Button(
-                    onClick = { sources = true },
+                    onClick = onAdd,
                     enabled = state.busy == null && !state.loading && !state.loadFailed,
                     modifier = Modifier.padding(6.dp).height(50.dp).widthIn(min = 156.dp),
                     shape = CircleShape,
@@ -384,23 +380,6 @@ private fun Gallery(
                     }
                     Spacer(Modifier.width(9.dp))
                     Text(state.busy ?: "添加媒体", style = MaterialTheme.typography.labelLarge)
-                }
-                DropdownMenu(
-                    expanded = sources,
-                    onDismissRequest = { sources = false },
-                    shape = RoundedCornerShape(20.dp),
-                    containerColor = colors.surface,
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("从相册添加") },
-                        leadingIcon = { Mark(Glyph.Image, colors.primary, 20.dp) },
-                        onClick = { sources = false; onAddPhotos() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("从文件添加") },
-                        leadingIcon = { Mark(Glyph.Folder, colors.primary, 20.dp) },
-                        onClick = { sources = false; onAddFiles() },
-                    )
                 }
             }
         }
@@ -541,7 +520,7 @@ private fun MediaTile(entry: MediaEntry, model: LibraryViewModel, onOpen: () -> 
     }
 }
 
-private fun durationLabel(ms: Long): String {
+internal fun durationLabel(ms: Long): String {
     val seconds = ms / 1000
     return if (seconds >= 3600) {
         String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
@@ -550,7 +529,10 @@ private fun durationLabel(ms: Long): String {
     }
 }
 
-internal enum class Glyph { Add, Search, Image, Video, Play, Settings, Close, Back, Trash, Folder, Export }
+internal enum class Glyph {
+    Add, Search, Image, Video, Play, Settings, Close, Back, Trash, Folder, Export, More,
+    Pause, Rewind, Forward, Previous, Next, Muted, Sound, Display, Fullscreen, ExitFullscreen,
+}
 
 @Composable
 internal fun Mark(glyph: Glyph, color: Color, size: Dp, description: String? = null) {
@@ -560,6 +542,11 @@ internal fun Mark(glyph: Glyph, color: Color, size: Dp, description: String? = n
             val stroke = Stroke(1.75f, cap = StrokeCap.Round)
             fun line(x: Float, y: Float, endX: Float, endY: Float) =
                 drawLine(color, Offset(x, y), Offset(endX, endY), 1.75f, StrokeCap.Round)
+            fun polygon(vararg points: Pair<Float, Float>) = drawPath(Path().apply {
+                moveTo(points.first().first, points.first().second)
+                points.drop(1).forEach { (x, y) -> lineTo(x, y) }
+                close()
+            }, color)
             when (glyph) {
                 Glyph.Add -> { line(12f, 5f, 12f, 19f); line(5f, 12f, 19f, 12f) }
                 Glyph.Search -> {
@@ -617,6 +604,53 @@ internal fun Mark(glyph: Glyph, color: Color, size: Dp, description: String? = n
                     line(5f, 14f, 5f, 19f)
                     line(5f, 19f, 19f, 19f)
                     line(19f, 19f, 19f, 14f)
+                }
+                Glyph.More -> {
+                    drawCircle(color, 1.65f, Offset(5.5f, 12f))
+                    drawCircle(color, 1.65f, Offset(12f, 12f))
+                    drawCircle(color, 1.65f, Offset(18.5f, 12f))
+                }
+                Glyph.Pause -> {
+                    drawRoundRect(color, Offset(5.4f, 4.2f), Size(4.5f, 15.6f), CornerRadius(1.2f))
+                    drawRoundRect(color, Offset(14.1f, 4.2f), Size(4.5f, 15.6f), CornerRadius(1.2f))
+                }
+                Glyph.Rewind -> {
+                    drawArc(color, -90f, 295f, false, Offset(4.7f, 6.5f), Size(15f, 15f), style = stroke)
+                    line(12.2f, 6.5f, 8.3f, 3.5f); line(12.2f, 6.5f, 8.3f, 9.3f)
+                }
+                Glyph.Forward -> {
+                    drawArc(color, -90f, -295f, false, Offset(4.3f, 6.5f), Size(15f, 15f), style = stroke)
+                    line(11.8f, 6.5f, 15.7f, 3.5f); line(11.8f, 6.5f, 15.7f, 9.3f)
+                }
+                Glyph.Previous -> {
+                    line(5.5f, 5.9f, 5.5f, 18.1f)
+                    polygon(18f to 5f, 7.5f to 12f, 18f to 19f)
+                }
+                Glyph.Next -> {
+                    line(18.5f, 5.9f, 18.5f, 18.1f)
+                    polygon(6f to 5f, 16.5f to 12f, 6f to 19f)
+                }
+                Glyph.Sound, Glyph.Muted -> {
+                    polygon(3f to 9f, 7f to 9f, 12f to 5f, 12f to 19f, 7f to 15f, 3f to 15f)
+                    if (glyph == Glyph.Sound) {
+                        drawArc(color, -45f, 90f, false, Offset(8.5f, 7.3f), Size(9.4f, 9.4f), style = stroke)
+                        drawArc(color, -43f, 86f, false, Offset(5.8f, 4.6f), Size(14.8f, 14.8f), style = stroke)
+                    } else {
+                        line(15.5f, 9.3f, 20.9f, 14.7f); line(20.9f, 9.3f, 15.5f, 14.7f)
+                    }
+                }
+                Glyph.Display -> {
+                    drawRoundRect(color, Offset(3.3f, 5.5f), Size(17.4f, 13f), CornerRadius(2.5f), style = stroke)
+                    line(7.2f, 10.0f, 7.2f, 14f); line(16.8f, 10.0f, 16.8f, 14f)
+                }
+                Glyph.Fullscreen, Glyph.ExitFullscreen -> {
+                    val outer = if (glyph == Glyph.Fullscreen) 4.8f else 9.1f
+                    val inner = if (glyph == Glyph.Fullscreen) 9.4f else 4.5f
+                    line(outer, outer, inner, outer); line(outer, outer, outer, inner)
+                    line(24f - outer, outer, 24f - inner, outer); line(24f - outer, outer, 24f - outer, inner)
+                    line(outer, 24f - outer, inner, 24f - outer); line(outer, 24f - outer, outer, 24f - inner)
+                    line(24f - outer, 24f - outer, 24f - inner, 24f - outer)
+                    line(24f - outer, 24f - outer, 24f - outer, 24f - inner)
                 }
             }
         }

@@ -39,10 +39,16 @@ internal object SourceDocuments {
         }
     }.distinct()
 
-    fun retain(context: Context, uri: Uri, flags: Int) {
-        if (flags and READ_WRITE == READ_WRITE && DocumentsContract.isDocumentUri(context, uri)) {
+    fun retain(context: Context, uri: Uri, flags: Int): Boolean {
+        if (!DocumentsContract.isDocumentUri(context, uri)) return false
+        if (flags and READ_WRITE == READ_WRITE) {
             runCatching { context.contentResolver.takePersistableUriPermission(uri, READ_WRITE) }
         }
+        return hasWriteGrant(context.contentResolver, uri)
+    }
+
+    fun hasWriteGrant(resolver: ContentResolver, uri: Uri) = resolver.persistedUriPermissions.any {
+        it.uri == uri && it.isReadPermission && it.isWritePermission
     }
 
     fun release(resolver: ContentResolver, uri: Uri) {

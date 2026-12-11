@@ -49,6 +49,8 @@ internal data class MediaEntry(
 
 internal data class MediaPage(val entries: List<MediaEntry>, val total: Int, val bytes: Long)
 
+internal data class VideoStart(val positionMs: Long, val previous: MediaEntry?, val next: MediaEntry?)
+
 internal data class LibraryStorage(
     val mediaBytes: Long,
     val thumbnailBytes: Long,
@@ -265,19 +267,53 @@ internal class MediaLibrary(private val context: Context) {
         }
     }
 
-    fun prepareSourceRemoval(source: SourceEntry, uri: Uri): SourceRemoval {
+    private fun source(id: String): SourceEntry? {
+        return database.readableDatabase.rawQuery(
+            "SELECT id, name, mime, bytes, duration, thumbnail, source_uri FROM media " +
+                "WHERE id = ? AND state = 'ready' AND source_pending = 1",
+            arrayOf(id),
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return@use null
+            val uri = cursor.getString(6)?.let(Uri::parse)
+            SourceEntry(cursor.entry(), uri, uri != null && SourceDocuments.hasWriteGrant(resolver, uri))
+        }
+    }
+
+    fun prepareSourceRemoval(id: String): SourceRemoval {
+        val source = source(id) ?: throw SourceUnavailableException()
+        val uri = source.uri?.takeIf { source.writable } ?: throw SourceUnavailableException()
         val document = SourceDocuments.inspect(context, uri)
         if (document.bytes != null && document.bytes != source.media.bytes) throw SourceMismatchException()
         return SourceRemoval(source.media, uri, document.name)
     }
 
+    suspend fun bindSource(id: String, uri: Uri, grantFlags: Int) {
+        val source = source(id) ?: throw SourceUnavailableException()
+        verifySource(source.media, uri)
+        currentCoroutineContext().ensureActive()
+        if (!SourceDocuments.retain(context, uri, grantFlags)) throw SourceUnavailableException()
+        val changed = database.writableDatabase.update("media", ContentValues().apply {
+            put("source_uri", uri.toString())
+        }, "id = ? AND state = 'ready' AND source_pending = 1", arrayOf(id))
+        if (changed != 1) throw SourceUnavailableException()
+    }
+
     suspend fun removeSource(removal: SourceRemoval) {
-        val db = database.writableDatabase
-        val entry = db.rawQuery(
-            "SELECT id, name, mime, bytes, duration, thumbnail FROM media WHERE id = ? AND state = 'ready' AND source_pending = 1",
-            arrayOf(removal.media.id),
-        ).use { cursor -> if (cursor.moveToFirst()) cursor.entry() else throw SourceUnavailableException() }
-        val snapshot = SourceDocuments.inspect(context, removal.uri)
+        val source = source(removal.media.id) ?: throw SourceUnavailableException()
+        if (source.uri != removal.uri || !source.writable) throw SourceUnavailableException()
+        verifySource(source.media, removal.uri)
+        currentCoroutineContext().ensureActive()
+        if (!DocumentsContract.deleteDocument(resolver, removal.uri)) throw SourceUnavailableException()
+        database.writableDatabase.update("media", ContentValues().apply {
+            put("source_pending", 0)
+            putNull("source_uri")
+        }, "id = ? OR source_uri = ?", arrayOf(source.media.id, removal.uri.toString()))
+        SourceDocuments.release(resolver, removal.uri)
+    }
+
+    private suspend fun verifySource(entry: MediaEntry, uri: Uri) {
+        val snapshot = SourceDocuments.inspect(context, uri)
+        if (snapshot.bytes != null && snapshot.bytes != entry.bytes) throw SourceMismatchException()
         val copyHash = try {
             digest(crypto.input(original(entry.id), entry.id), entry.bytes)
         } catch (error: CancellationException) {
@@ -285,18 +321,37 @@ internal class MediaLibrary(private val context: Context) {
         } catch (error: Exception) {
             throw VaultVerificationException(error)
         }
-        val originalStream = resolver.openInputStream(removal.uri) ?: throw SourceUnavailableException()
+        val originalStream = resolver.openInputStream(uri) ?: throw SourceUnavailableException()
         val originalHash = digest(originalStream, entry.bytes)
-        if (!MessageDigest.isEqual(copyHash, originalHash) || SourceDocuments.inspect(context, removal.uri) != snapshot) {
+        if (!MessageDigest.isEqual(copyHash, originalHash) || SourceDocuments.inspect(context, uri) != snapshot) {
             throw SourceMismatchException()
         }
-        currentCoroutineContext().ensureActive()
-        if (!DocumentsContract.deleteDocument(resolver, removal.uri)) throw SourceUnavailableException()
-        db.update("media", ContentValues().apply {
-            put("source_pending", 0)
-            putNull("source_uri")
-        }, "id = ? OR source_uri = ?", arrayOf(entry.id, removal.uri.toString()))
-        SourceDocuments.release(resolver, removal.uri)
+    }
+
+    fun videoStart(entry: MediaEntry): VideoStart {
+        val db = database.readableDatabase
+        val record = db.rawQuery(
+            "SELECT imported, played_ms FROM media WHERE id = ? AND state = 'ready'", arrayOf(entry.id),
+        ).use { if (it.moveToFirst()) it.getLong(0) to it.getLong(1) else null }
+            ?: return VideoStart(0, null, null)
+
+        fun adjacent(newer: Boolean): MediaEntry? {
+            val comparison = if (newer) ">" else "<"
+            val order = if (newer) "ASC" else "DESC"
+            return db.rawQuery(
+                "SELECT id, name, mime, bytes, duration, thumbnail FROM media WHERE state = 'ready' AND mime LIKE 'video/%' " +
+                    "AND (imported $comparison ? OR (imported = ? AND id $comparison ?)) " +
+                    "ORDER BY imported $order, id $order LIMIT 1",
+                arrayOf(record.first.toString(), record.first.toString(), entry.id),
+            ).use { if (it.moveToFirst()) it.entry() else null }
+        }
+        return VideoStart(record.second, adjacent(newer = true), adjacent(newer = false))
+    }
+
+    fun saveVideoPosition(id: String, positionMs: Long) {
+        database.writableDatabase.update("media", ContentValues().apply {
+            put("played_ms", positionMs.coerceAtLeast(0))
+        }, "id = ? AND state = 'ready' AND mime LIKE 'video/%'", arrayOf(id))
     }
 
     suspend fun export(entry: MediaEntry, uri: Uri) {
@@ -461,7 +516,7 @@ internal class MediaLibrary(private val context: Context) {
         override fun close() = input.close()
     }
 
-    private class Catalog(context: Context, file: File) : SQLiteOpenHelper(context, file.absolutePath, null, 2) {
+    private class Catalog(context: Context, file: File) : SQLiteOpenHelper(context, file.absolutePath, null, 3) {
         init { setWriteAheadLoggingEnabled(true) }
 
         override fun onCreate(db: SQLiteDatabase) {
@@ -470,7 +525,7 @@ internal class MediaLibrary(private val context: Context) {
                     id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL,
                     imported INTEGER NOT NULL, state TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0,
                     duration INTEGER NOT NULL DEFAULT 0, thumbnail INTEGER NOT NULL DEFAULT 0,
-                    source_uri TEXT, source_pending INTEGER NOT NULL DEFAULT 1
+                    source_uri TEXT, source_pending INTEGER NOT NULL DEFAULT 1, played_ms INTEGER NOT NULL DEFAULT 0
                 )""".trimIndent(),
             )
             db.execSQL("CREATE INDEX media_recent ON media(state, imported DESC, id DESC)")
@@ -481,6 +536,7 @@ internal class MediaLibrary(private val context: Context) {
                 db.execSQL("ALTER TABLE media ADD COLUMN source_uri TEXT")
                 db.execSQL("ALTER TABLE media ADD COLUMN source_pending INTEGER NOT NULL DEFAULT 1")
             }
+            if (oldVersion < 3) db.execSQL("ALTER TABLE media ADD COLUMN played_ms INTEGER NOT NULL DEFAULT 0")
         }
     }
 }

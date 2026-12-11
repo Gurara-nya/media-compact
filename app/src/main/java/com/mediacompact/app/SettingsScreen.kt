@@ -68,8 +68,8 @@ internal fun SettingsScreen(
                     Mark(Glyph.Trash, colors.primary, 21.dp)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("清理源文件", style = MaterialTheme.typography.titleMedium)
-                        Text("查看已导入媒体的源件", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                        Text("原件管理", style = MaterialTheme.typography.titleMedium)
+                        Text("查看和移出已导入媒体的原件", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                     }
                     state.storage?.let {
                         Text("${it.pendingSources} 项", color = colors.primary, style = MaterialTheme.typography.labelLarge)
@@ -174,8 +174,8 @@ internal fun SourceCleanupScreen(
     state: SettingsState,
     busy: String?,
     onBack: () -> Unit,
-    onUseSource: (SourceEntry) -> Unit,
-    onChooseSource: (SourceEntry) -> Unit,
+    onMoveSource: (SourceEntry) -> Unit,
+    onBindSource: (SourceEntry) -> Unit,
     onMore: () -> Unit,
     onRefresh: () -> Unit,
 ) {
@@ -195,10 +195,10 @@ internal fun SourceCleanupScreen(
             modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(), state = list,
             contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item { SettingsHeader("清理源文件", onBack) }
+            item { SettingsHeader("原件管理", onBack) }
             item {
                 Text(
-                    busy ?: "选择系统中的原件。应用会核对它与库内副本的完整内容，再执行删除。",
+                    busy ?: "选择「移出原件」后，应用会核对库内副本和已授权的原件。",
                     color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(bottom = 4.dp),
                 )
@@ -215,14 +215,14 @@ internal fun SourceCleanupScreen(
                 }
             }
             items(state.sources, key = { it.media.id }) { source ->
-                SourceCard(source, busy == null, onUseSource, onChooseSource)
+                SourceCard(source, busy == null, onMoveSource, onBindSource)
             }
         }
     }
 }
 
 @Composable
-private fun SourceCard(source: SourceEntry, enabled: Boolean, onUse: (SourceEntry) -> Unit, onChoose: (SourceEntry) -> Unit) {
+private fun SourceCard(source: SourceEntry, enabled: Boolean, onMove: (SourceEntry) -> Unit, onBind: (SourceEntry) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     Surface(color = colors.surface, shape = RoundedCornerShape(22.dp)) {
@@ -233,15 +233,15 @@ private fun SourceCard(source: SourceEntry, enabled: Boolean, onUse: (SourceEntr
                 Column(Modifier.weight(1f)) {
                     Text(source.media.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val detail = Formatter.formatShortFileSize(context, source.media.bytes)
-                    Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                    val status = if (source.writable) "已授权" else "待绑定原件"
+                    Text("$detail · $status", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                 }
             }
             Row(Modifier.align(Alignment.End)) {
-                TextButton(onClick = { onChoose(source) }, enabled = enabled) {
-                    Text(if (source.writable) "重新选择" else "选择原件")
-                }
-                if (source.writable) TextButton(onClick = { onUse(source) }, enabled = enabled) {
-                    Text("清理原件", color = colors.error)
+                if (source.writable) {
+                    TextButton(onClick = { onMove(source) }, enabled = enabled) { Text("移出原件", color = colors.error) }
+                } else {
+                    TextButton(onClick = { onBind(source) }, enabled = enabled) { Text("绑定原件") }
                 }
             }
         }

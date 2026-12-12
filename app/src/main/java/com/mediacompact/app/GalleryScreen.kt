@@ -1,0 +1,1477 @@
+package com.mediacompact.app
+
+import android.graphics.Bitmap
+import android.text.format.Formatter
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridItemScope
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.TopAppBarState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+private const val MinColumns = 2
+
+private enum class HeaderMode { Browse, Search, Select }
+
+private enum class GridGesture { Released, Scrolled, Pinch }
+
+/** Where each visible tile sits, so the grid can hit-test long-press drags without per-tile gesture handlers. */
+internal class TileRegistry {
+    private val tiles = HashMap<String, LayoutCoordinates>()
+    private val headers = HashMap<String, LayoutCoordinates>()
+    var grid: LayoutCoordinates? = null
+
+    fun register(key: String, coordinates: LayoutCoordinates) {
+        tiles[key] = coordinates
+    }
+
+    fun unregister(key: String) {
+        tiles.remove(key)
+    }
+
+    fun registerHeader(key: String, coordinates: LayoutCoordinates) {
+        headers[key] = coordinates
+    }
+
+    fun unregisterHeader(key: String) {
+        headers.remove(key)
+    }
+
+    /** Key of the tile under [position]; null over a section header, which floats above the tiles beneath it. */
+    fun idAt(position: Offset): String? {
+        val parent = grid?.takeIf { it.isAttached } ?: return null
+        fun hit(coordinates: LayoutCoordinates) =
+            coordinates.isAttached && parent.localBoundingBoxOf(coordinates, clipBounds = false).contains(position)
+        if (headers.values.any(::hit)) return null
+        for ((key, coordinates) in tiles) {
+            if (hit(coordinates)) return key
+        }
+        return null
+    }
+}
+
+/** One cell of the grid. The same item can appear in several sections, each with its own [key]. */
+internal data class GridTile(val key: String, val section: String?, val entry: MediaEntry)
+
+/** A fold of the grouped library: favourites, one per tag, or everything without a tag. */
+internal data class GallerySection(
+    val key: String,
+    val title: String,
+    val glyph: Glyph,
+    val tag: MediaTag?,
+    val items: List<MediaEntry>,
+)
+
+/** Splits the loaded items into sections; an item with several tags shows up under each of them. */
+internal fun gallerySections(state: LibraryState): List<GallerySection> {
+    val items = state.items
+    val sections = mutableListOf<GallerySection>()
+    if (!state.filter.favorites) {
+        val favorites = items.filter { it.marked }
+        if (favorites.isNotEmpty()) sections += GallerySection(FavoritesSection, "收藏", Glyph.HeartFilled, null, favorites)
+    }
+    val byTag = HashMap<String, MutableList<MediaEntry>>()
+    items.forEach { entry -> entry.tags.forEach { tag -> byTag.getOrPut(tag.key) { mutableListOf() }.add(entry) } }
+    state.catalogTags.forEach { tag ->
+        byTag[tag.key]?.let { sections += GallerySection(sectionKey(tag), tag.name, Glyph.Tag, tag, it) }
+    }
+    val untagged = items.filter { it.tags.isEmpty() }
+    if (untagged.isNotEmpty()) sections += GallerySection(UntaggedSection, "未加标签", Glyph.Image, null, untagged)
+    return sections
+}
+
+private enum class GalleryPhase { Failed, Loading, NoMatch, Empty, Content }
+
+/** Naming dialog of the gallery: a new tag for the selection, or a new name for an existing tag. */
+private sealed interface TagNaming {
+    data object Create : TagNaming
+    data class Rename(val tag: MediaTag) : TagNaming
+}
+
+/** Tiles cascade in once per process, the first time the library appears. */
+private var galleryIntroShown = false
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+@Composable
+internal fun Gallery(
+    state: LibraryState,
+    model: LibraryViewModel,
+    grid: LazyGridState,
+    header: TopAppBarState,
+    active: Boolean,
+    selection: Set<String>,
+    onSelectionChange: (Set<String>) -> Unit,
+    searching: Boolean,
+    onSearchingChange: (Boolean) -> Unit,
+    columns: Int,
+    onColumnsChange: (Int) -> Unit,
+    onSettings: () -> Unit,
+    onAdd: () -> Unit,
+    onDelete: (List<MediaEntry>) -> Unit,
+    onMoveSources: (List<String>) -> Unit,
+    onLock: (Offset) -> Unit,
+    onPlayAudio: (MediaEntry, List<MediaEntry>?) -> Unit,
+    playingId: String?,
+    playing: Boolean,
+    miniPlayer: Boolean,
+) {
+    val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val behavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(header)
+    val selecting = selection.isNotEmpty()
+    val keyboard = WindowInsets.ime.getBottom(density) > 0
+    val registry = remember { TileRegistry() }
+    val openedId = state.opened?.id
+    val scrolled by remember { derivedStateOf { grid.firstVisibleItemIndex > 0 || grid.firstVisibleItemScrollOffset > 0 } }
+    var pinchScale by remember { mutableFloatStateOf(1f) }
+    var pinching by remember { mutableStateOf(false) }
+    var naming by remember { mutableStateOf<TagNaming?>(null) }
+    var deletingTag by remember { mutableStateOf<MediaTag?>(null) }
+    val dock by animateDpAsState(if (miniPlayer && !selecting) 80.dp else 0.dp, Motion.smooth(), label = "miniDock")
+
+    val sections = remember(state.items, state.catalogTags, state.filter, state.grouped) {
+        if (state.grouped) gallerySections(state) else emptyList()
+    }
+    val tiles = remember(state.items, sections, state.collapsed, state.grouped) {
+        if (!state.grouped) {
+            state.items.map { GridTile(it.id, null, it) }
+        } else {
+            sections.filter { it.key !in state.collapsed }.flatMap { section ->
+                section.items.map { GridTile(tileKey(section.key, it.id), section.key, it) }
+            }
+        }
+    }
+    // Lazy-list index of each section header: one header row, then the section's tiles unless it is folded away.
+    val headerIndex = remember(sections, state.collapsed) {
+        var index = 0
+        sections.associate { section ->
+            val at = index
+            index += 1 + if (section.key in state.collapsed) 0 else section.items.size
+            section.key to at
+        }
+    }
+    val selectedEntries = remember(state.items, selection) { state.items.filter { it.id in selection } }
+
+    fun toggle(id: String) {
+        val adding = id !in selection
+        haptics.performHapticFeedback(if (adding) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff)
+        onSelectionChange(if (adding) selection + id else selection - id)
+    }
+
+    fun toggleSection(key: String) {
+        haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+        val at = headerIndex[key]
+        // Folding a section whose header is pinned at the top: bring the header back to its place first, so the
+        // grid does not jump to wherever the vanished tiles used to be.
+        if (key !in state.collapsed && at != null && at < grid.firstVisibleItemIndex) {
+            scope.launch {
+                grid.scrollToItem(at)
+                model.toggleSection(key)
+            }
+        } else {
+            model.toggleSection(key)
+        }
+    }
+
+    BackHandler(enabled = active && (selecting || searching)) {
+        if (selecting) {
+            onSelectionChange(emptySet())
+        } else {
+            onSearchingChange(false)
+            model.query("")
+        }
+    }
+
+    LaunchedEffect(state.items.size, state.count, state.loading, state.grouped) {
+        if (!state.grouped && !state.loading && state.items.isNotEmpty() && state.items.size < state.count) {
+            snapshotFlow { grid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }.collect { index ->
+                if (index >= state.items.size - 6) model.loadMore()
+            }
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize()
+            .then(if (state.opened != null) Modifier.clearAndSetSemantics { } else Modifier)
+            .windowInsetsPadding(
+                WindowInsets.navigationBarsIgnoringVisibility.union(WindowInsets.displayCutout).only(WindowInsetsSides.Horizontal),
+            )
+            .nestedScroll(behavior.nestedScrollConnection),
+    ) {
+        GalleryHeader(
+            state = state,
+            model = model,
+            header = header,
+            elevated = scrolled,
+            selection = selection,
+            searching = searching,
+            onSearchingChange = onSearchingChange,
+            onClearSelection = { onSelectionChange(emptySet()) },
+            onSelectAll = {
+                val all = state.items.mapTo(LinkedHashSet()) { it.id }
+                haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+                onSelectionChange(if (selection.containsAll(all)) emptySet() else all)
+            },
+            onMove = { onMoveSources(selectedEntries.map { it.id }) },
+            onDelete = { onDelete(selectedEntries) },
+            onSettings = onSettings,
+            onLock = onLock,
+            onRenameTag = { naming = TagNaming.Rename(it) },
+            onDeleteTag = { deletingTag = it },
+        )
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val automatic = when {
+                maxWidth < 600.dp -> 3
+                maxWidth < 840.dp -> 5
+                else -> 6
+            }
+            val count = if (columns == 0) automatic else columns
+            val maxColumns = automatic + 3
+            val spacing = when {
+                count <= 2 -> 6.dp
+                count == 3 -> 4.dp
+                else -> 3.dp
+            }
+            val corner = when (count) {
+                2 -> 20.dp
+                3 -> 14.dp
+                4 -> 11.dp
+                5 -> 9.dp
+                else -> 7.dp
+            }
+            val navigationBottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
+            val filtered = state.query.isNotBlank() || state.filter != MediaFilter.All || state.selectedTag != null
+            val phase = when {
+                state.loadFailed && state.items.isEmpty() -> GalleryPhase.Failed
+                state.loading && state.items.isEmpty() -> GalleryPhase.Loading
+                state.items.isEmpty() && filtered -> GalleryPhase.NoMatch
+                state.items.isEmpty() -> GalleryPhase.Empty
+                else -> GalleryPhase.Content
+            }
+
+            // Keep the tile of the item shown in the viewer on screen, so closing always lands on it.
+            LaunchedEffect(openedId, count, state.openedSection) {
+                val id = openedId ?: return@LaunchedEffect
+                val section = state.openedSection
+                val index = if (section == null || !state.grouped) {
+                    state.items.indexOfFirst { it.id == id }
+                } else {
+                    val start = headerIndex[section] ?: return@LaunchedEffect
+                    if (section in state.collapsed) return@LaunchedEffect
+                    val position = sections.firstOrNull { it.key == section }?.items?.indexOfFirst { it.id == id } ?: -1
+                    if (position < 0) -1 else start + 1 + position
+                }
+                if (index >= 0 && grid.layoutInfo.visibleItemsInfo.none { it.index == index }) {
+                    grid.scrollToItem((index - count).coerceAtLeast(0))
+                }
+            }
+            LaunchedEffect(phase) {
+                if (phase == GalleryPhase.Content && !galleryIntroShown) {
+                    delay(1_200)
+                    galleryIntroShown = true
+                }
+            }
+
+            AnimatedContent(
+                targetState = phase,
+                transitionSpec = { fadeIn(tween(280, delayMillis = 40)) togetherWith fadeOut(tween(180)) },
+                modifier = Modifier.fillMaxSize(),
+                label = "galleryPhase",
+            ) { current ->
+                when (current) {
+                    GalleryPhase.Failed -> GalleryMessage(
+                        glyph = Glyph.Image,
+                        title = "媒体库暂时无法打开",
+                        detail = "重新读取一次通常可以解决。",
+                    ) { FilledTonalButton(onClick = { model.refresh() }) { Text("重试") } }
+                    GalleryPhase.Loading -> SkeletonGrid(count, corner, spacing)
+                    GalleryPhase.NoMatch -> {
+                        val noFavorites = state.filter.favorites && state.query.isBlank() && state.selectedTag == null
+                        GalleryMessage(
+                            glyph = if (noFavorites) Glyph.Heart else Glyph.Search,
+                            title = if (noFavorites) "还没有收藏" else "没有匹配的媒体",
+                            detail = if (noFavorites) "预览时点按爱心，或多选后点「收藏」，喜欢的内容会集中在这里。" else "试试其他关键词或筛选条件。",
+                        ) {
+                            FilledTonalButton(onClick = {
+                                if (state.query.isNotEmpty()) model.query("")
+                                if (state.filter != MediaFilter.All) model.filter(MediaFilter.All)
+                                if (state.selectedTag != null) model.filterTag(null)
+                            }) { Text(if (noFavorites) "查看全部" else "清除筛选") }
+                        }
+                    }
+                    GalleryPhase.Empty -> GalleryMessage(
+                        glyph = Glyph.Image,
+                        title = "还没有媒体",
+                        detail = "添加本机的图片、视频和音频，加密保存在媒体库。",
+                        illustration = true,
+                    )
+                    GalleryPhase.Content -> {
+                        val currentTiles by rememberUpdatedState(tiles)
+                        val currentSelection by rememberUpdatedState(selection)
+                        val currentCount by rememberUpdatedState(count)
+                        val intro = !galleryIntroShown
+                        val placement = if (pinching) {
+                            null
+                        } else {
+                            spring(dampingRatio = 0.85f, stiffness = 420f, visibilityThreshold = IntOffset.VisibilityThreshold)
+                        }
+                        val tile: @Composable LazyGridItemScope.(GridTile, Int) -> Unit = { cell, index ->
+                            val entry = cell.entry
+                            MediaTile(
+                                entry = entry,
+                                model = model,
+                                corner = corner,
+                                selected = entry.id in selection,
+                                selecting = selecting,
+                                hidden = entry.id == openedId && cell.section == state.openedSection,
+                                registry = registry,
+                                tileKey = cell.key,
+                                introDelay = if (intro && index < 36) index * 26 else -1,
+                                nowPlaying = entry.id == playingId,
+                                playing = playing,
+                                onClick = {
+                                    when {
+                                        selecting -> toggle(entry.id)
+                                        entry.audio -> onPlayAudio(entry, cell.section?.let { key -> sections.firstOrNull { it.key == key }?.items })
+                                        else -> model.open(entry, cell.section)
+                                    }
+                                },
+                                onLongPress = { toggle(entry.id) },
+                                modifier = Modifier.animateItem(fadeInSpec = tween(220), placementSpec = placement, fadeOutSpec = tween(160)),
+                            )
+                        }
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(count),
+                            state = grid,
+                            modifier = Modifier.fillMaxSize()
+                                .onPlaced { registry.grid = it }
+                                .galleryGestures(
+                                    grid = grid,
+                                    registry = registry,
+                                    tiles = { currentTiles },
+                                    selection = { currentSelection },
+                                    onSelection = onSelectionChange,
+                                    columns = { currentCount },
+                                    maxColumns = maxColumns,
+                                    onColumns = onColumnsChange,
+                                    onPinch = { scale ->
+                                        pinching = true
+                                        pinchScale = scale
+                                    },
+                                    onPinchEnd = {
+                                        scope.launch {
+                                            animate(pinchScale, 1f, animationSpec = spring(dampingRatio = 0.8f, stiffness = 380f)) { value, _ ->
+                                                pinchScale = value
+                                            }
+                                            pinching = false
+                                        }
+                                    },
+                                    haptics = haptics,
+                                    scope = scope,
+                                )
+                                .graphicsLayer {
+                                    scaleX = pinchScale
+                                    scaleY = pinchScale
+                                    transformOrigin = TransformOrigin(0.5f, 0f)
+                                },
+                            contentPadding = PaddingValues(
+                                start = 10.dp, end = 10.dp, top = 2.dp,
+                                bottom = navigationBottom + (if (selecting) 150.dp else 104.dp) + dock,
+                            ),
+                            horizontalArrangement = Arrangement.spacedBy(spacing),
+                            verticalArrangement = Arrangement.spacedBy(spacing),
+                        ) {
+                            if (state.grouped) {
+                                var shown = 0
+                                sections.forEach { section ->
+                                    val folded = section.key in state.collapsed
+                                    stickyHeader(key = "header:${section.key}", contentType = "header") {
+                                        SectionHeader(
+                                            section = section,
+                                            collapsed = folded,
+                                            selecting = selecting,
+                                            selected = section.items.count { it.id in selection },
+                                            registry = registry,
+                                            onToggle = { toggleSection(section.key) },
+                                            onSelectSection = {
+                                                val ids = section.items.map { it.id }
+                                                val all = selection.containsAll(ids)
+                                                haptics.performHapticFeedback(if (all) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
+                                                onSelectionChange(if (all) selection - ids.toSet() else selection + ids)
+                                            },
+                                            onFilter = {
+                                                if (section.tag != null) model.filterTag(section.tag) else model.filter(MediaFilter.Favorites)
+                                            },
+                                            onRename = section.tag?.let { tag -> { naming = TagNaming.Rename(tag) } },
+                                            onDeleteTag = section.tag?.let { tag -> { deletingTag = tag } },
+                                            modifier = Modifier.animateItem(fadeInSpec = tween(220), placementSpec = placement, fadeOutSpec = tween(160)),
+                                        )
+                                    }
+                                    if (!folded) {
+                                        val first = shown
+                                        itemsIndexed(
+                                            section.items,
+                                            key = { _, item -> tileKey(section.key, item.id) },
+                                            contentType = { _, _ -> "media" },
+                                        ) { index, entry -> tile(GridTile(tileKey(section.key, entry.id), section.key, entry), first + index) }
+                                        shown += section.items.size
+                                    }
+                                }
+                            } else {
+                                itemsIndexed(state.items, key = { _, item -> item.id }, contentType = { _, _ -> "media" }) { index, entry ->
+                                    tile(GridTile(entry.id, null, entry), index)
+                                }
+                                if (state.items.size < state.count) {
+                                    item(key = "more", span = { GridItemSpan(maxLineSpan) }) {
+                                        Box(Modifier.fillMaxWidth().height(72.dp), contentAlignment = Alignment.Center) {
+                                            LoadingIndicator(Modifier.size(40.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val expanded by remember { derivedStateOf { grid.firstVisibleItemIndex == 0 && grid.firstVisibleItemScrollOffset < 48 } }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = !selecting && !keyboard && state.busy == null && !(state.loadFailed && state.items.isEmpty()),
+                modifier = Modifier.align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = navigationBottom + 16.dp + dock),
+                enter = scaleIn(spring(dampingRatio = 0.6f, stiffness = 500f), initialScale = 0.4f) + fadeIn(),
+                exit = scaleOut(tween(160), targetScale = 0.4f) + fadeOut(tween(120)),
+            ) {
+                ExtendedFloatingActionButton(
+                    text = { Text("添加媒体", style = MaterialTheme.typography.labelLarge) },
+                    // The extended FAB hides its text from accessibility, so the icon carries the label.
+                    icon = { Mark(Glyph.Add, colors.onPrimary, 24.dp, "添加媒体") },
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
+                        onAdd()
+                    },
+                    expanded = expanded,
+                    containerColor = colors.primary,
+                    contentColor = colors.onPrimary,
+                )
+            }
+
+            // Selection mode: favourites and every tag one tap away, for all selected items at once.
+            androidx.compose.animation.AnimatedVisibility(
+                visible = selecting && !keyboard,
+                modifier = Modifier.align(Alignment.BottomCenter)
+                    .padding(start = 12.dp, end = 12.dp, bottom = navigationBottom + 12.dp),
+                enter = slideInVertically(spring(dampingRatio = 0.8f, stiffness = 420f)) { it } + fadeIn(tween(160)),
+                exit = slideOutVertically(tween(200, easing = Motion.EmphasizedAccelerate)) { it } + fadeOut(tween(160)),
+                label = "quickTags",
+            ) {
+                QuickTagBar(
+                    selected = selectedEntries,
+                    catalog = state.catalogTags,
+                    onFavorite = { model.toggleMarked(selectedEntries) },
+                    onTag = { tag -> model.toggleTag(selectedEntries, tag) },
+                    onNewTag = { naming = TagNaming.Create },
+                )
+            }
+        }
+    }
+
+    when (val current = naming) {
+        null -> Unit
+        TagNaming.Create -> TagNameDialog(
+            title = "新建标签",
+            detail = "会添加到所选的 ${selectedEntries.size} 项。",
+            initial = "",
+            confirm = "添加",
+            onDismiss = { naming = null },
+            onConfirm = { name -> model.createTag(selectedEntries, name).also { if (it) naming = null } },
+        )
+        is TagNaming.Rename -> TagNameDialog(
+            title = "重命名标签",
+            detail = "所有带「${current.tag.name}」的文件都会改用新名称。",
+            initial = current.tag.name,
+            confirm = "重命名",
+            onDismiss = { naming = null },
+            onConfirm = { name -> model.renameTag(current.tag, name).also { if (it) naming = null } },
+        )
+    }
+    deletingTag?.let { tag ->
+        ConfirmDialog(
+            glyph = Glyph.Tag,
+            title = "删除标签「${tag.name}」？",
+            text = "只会从文件上取下这个标签，文件本身不受影响。",
+            confirm = "删除标签",
+            destructive = true,
+            onConfirm = {
+                deletingTag = null
+                model.deleteTag(tag)
+            },
+            onDismiss = { deletingTag = null },
+        )
+    }
+}
+
+/** Pinned title row of one section: tap to fold it away or open it, long press for tag actions. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SectionHeader(
+    section: GallerySection,
+    collapsed: Boolean,
+    selecting: Boolean,
+    selected: Int,
+    registry: TileRegistry,
+    onToggle: () -> Unit,
+    onSelectSection: () -> Unit,
+    onFilter: () -> Unit,
+    onRename: (() -> Unit)?,
+    onDeleteTag: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val haptics = LocalHapticFeedback.current
+    var menu by remember { mutableStateOf(false) }
+    val turn by animateFloatAsState(if (collapsed) -90f else 0f, spring(dampingRatio = 0.7f, stiffness = 500f), label = "sectionChevron")
+    val favorites = section.key == FavoritesSection
+    DisposableEffect(section.key) { onDispose { registry.unregisterHeader(section.key) } }
+    Box(
+        modifier.fillMaxWidth()
+            .onPlaced { registry.registerHeader(section.key, it) }
+            .background(colors.background)
+            .padding(top = 6.dp, bottom = 4.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                .combinedClickable(
+                    onClickLabel = if (collapsed) "展开" else "收起",
+                    onLongClickLabel = "更多操作",
+                    onClick = onToggle,
+                    onLongClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        menu = true
+                    },
+                )
+                .padding(start = 6.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // Title and count stay together on the left; a long tag name ellipsizes before pushing the controls out.
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(30.dp).background(if (favorites) FavoriteRed.copy(alpha = 0.16f) else colors.secondaryContainer, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Mark(section.glyph, if (favorites) FavoriteRed else colors.onSecondaryContainer, 16.dp)
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    section.title, Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.width(8.dp))
+                AnimatedContent(
+                    targetState = if (selecting && selected > 0) "$selected / ${section.items.size}" else "${section.items.size}",
+                    transitionSpec = {
+                        (slideInVertically { it / 2 } + fadeIn(tween(160))) togetherWith (slideOutVertically { -it / 2 } + fadeOut(tween(120)))
+                    },
+                    label = "sectionCount",
+                ) { count ->
+                    Text(
+                        count,
+                        Modifier.background(colors.surfaceContainerHigh, CircleShape).padding(horizontal = 8.dp, vertical = 2.dp),
+                        color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    )
+                }
+            }
+            AnimatedVisibility(
+                visible = selecting,
+                enter = scaleIn(spring(dampingRatio = 0.55f, stiffness = 600f), initialScale = 0.3f) + fadeIn(),
+                exit = scaleOut(tween(140), targetScale = 0.3f) + fadeOut(tween(120)),
+            ) {
+                Box(
+                    Modifier.size(40.dp).clip(CircleShape)
+                        .clickable(role = Role.Checkbox, onClickLabel = "选择本区", onClick = onSelectSection)
+                        .semantics { this.selected = selected == section.items.size },
+                    contentAlignment = Alignment.Center,
+                ) { SelectionCheck(selected == section.items.size, ring = colors.outline) }
+            }
+            Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                Mark(
+                    Glyph.ChevronDown, colors.onSurfaceVariant, 20.dp, if (collapsed) "已收起" else "已展开",
+                    Modifier.graphicsLayer { rotationZ = turn },
+                )
+            }
+        }
+        DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(18.dp), containerColor = colors.surfaceContainerHigh) {
+            if (section.key != UntaggedSection) {
+                DropdownMenuItem(
+                    text = { Text(if (section.tag != null) "只看「${section.title}」" else "只看收藏") },
+                    leadingIcon = { Mark(Glyph.Search, colors.onSurfaceVariant, 20.dp) },
+                    onClick = {
+                        menu = false
+                        onFilter()
+                    },
+                )
+            }
+            DropdownMenuItem(
+                text = { Text(if (collapsed) "展开" else "收起") },
+                leadingIcon = { Mark(Glyph.Sections, colors.onSurfaceVariant, 20.dp) },
+                onClick = {
+                    menu = false
+                    onToggle()
+                },
+            )
+            if (onRename != null) {
+                DropdownMenuItem(
+                    text = { Text("重命名标签") },
+                    leadingIcon = { Mark(Glyph.Edit, colors.onSurfaceVariant, 20.dp) },
+                    onClick = {
+                        menu = false
+                        onRename()
+                    },
+                )
+            }
+            if (onDeleteTag != null) {
+                DropdownMenuItem(
+                    text = { Text("删除标签", color = colors.error) },
+                    leadingIcon = { Mark(Glyph.Trash, colors.error, 20.dp) },
+                    onClick = {
+                        menu = false
+                        onDeleteTag()
+                    },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GalleryHeader(
+    state: LibraryState,
+    model: LibraryViewModel,
+    header: TopAppBarState,
+    elevated: Boolean,
+    selection: Set<String>,
+    searching: Boolean,
+    onSearchingChange: (Boolean) -> Unit,
+    onClearSelection: () -> Unit,
+    onSelectAll: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit,
+    onSettings: () -> Unit,
+    onLock: (Offset) -> Unit,
+    onRenameTag: (MediaTag) -> Unit,
+    onDeleteTag: (MediaTag) -> Unit,
+) {
+    val context = LocalContext.current
+    var lockCenter by remember { mutableStateOf(Offset.Unspecified) }
+    val mode = when {
+        selection.isNotEmpty() -> HeaderMode.Select
+        searching -> HeaderMode.Search
+        else -> HeaderMode.Browse
+    }
+    val selecting = mode == HeaderMode.Select
+    val title = if (selecting) "已选 ${selection.size} 项" else "媒体库"
+    // Selection keeps the header's height: only the title and the pinned actions change, so the grid never jumps
+    // under a finger that is still dragging out a selection.
+    CollapsingHeader(
+        state = header,
+        title = title,
+        subtitle = if (selecting) {
+            "点按增减，长按拖动连选，下方一键加标签"
+        } else {
+            "${state.count} 项 · ${Formatter.formatShortFileSize(context, state.bytes)}"
+        },
+        titleVisible = mode != HeaderMode.Search,
+        elevated = elevated || selecting,
+        hasNavigation = selecting,
+        titleContent = {
+            AnimatedContent(
+                targetState = title,
+                transitionSpec = {
+                    (slideInVertically(tween(260, easing = Motion.EmphasizedDecelerate)) { it / 2 } + fadeIn(tween(200))) togetherWith
+                        (slideOutVertically(tween(180)) { -it / 2 } + fadeOut(tween(120))) using SizeTransform(clip = false)
+                },
+                label = "galleryTitle",
+            ) { Text(it, style = MaterialTheme.typography.headlineLarge, maxLines = 1) }
+        },
+        pinned = {
+            AnimatedContent(
+                targetState = mode,
+                transitionSpec = {
+                    (fadeIn(tween(220, delayMillis = 60)) + slideInVertically(tween(260, easing = Motion.EmphasizedDecelerate)) { it / 4 }) togetherWith
+                        fadeOut(tween(120))
+                },
+                contentAlignment = Alignment.CenterStart,
+                label = "headerMode",
+            ) { current ->
+                when (current) {
+                    HeaderMode.Browse -> Row(
+                        Modifier.fillMaxSize().padding(horizontal = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Spacer(Modifier.weight(1f))
+                        IconAction(Glyph.Search, "搜索文件名或标签", { onSearchingChange(true) })
+                        IconAction(
+                            Glyph.Lock, "锁定", { onLock(lockCenter) },
+                            modifier = Modifier.onGloballyPositioned { lockCenter = it.boundsInRoot().center },
+                        )
+                        IconAction(Glyph.Settings, "设置", onSettings)
+                    }
+                    HeaderMode.Search -> SearchBar(
+                        query = state.query,
+                        results = state.count,
+                        onQuery = model::query,
+                        onClose = {
+                            onSearchingChange(false)
+                            model.query("")
+                        },
+                    )
+                    HeaderMode.Select -> SelectionBar(onClearSelection, onSelectAll, onMove, onDelete)
+                }
+            }
+        },
+        below = {
+            Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp)) {
+                SegmentedTabs(
+                    labels = MediaFilter.entries.map { it.label },
+                    selected = state.filter.ordinal,
+                    onSelect = { model.filter(MediaFilter.entries[it]) },
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { LabelFilters(state, model, onRenameTag, onDeleteTag) }
+                    Spacer(Modifier.width(8.dp))
+                    SortChip(state.sort, model::sort)
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun SearchBar(query: String, results: Int, onQuery: (String) -> Unit, onClose: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val focus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    Row(Modifier.fillMaxSize().padding(start = 4.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconAction(Glyph.Back, "关闭搜索", onClose)
+        BasicTextField(
+            value = query,
+            onValueChange = onQuery,
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+            cursorBrush = SolidColor(colors.primary),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+            modifier = Modifier.weight(1f).height(48.dp).focusRequester(focus),
+            decorationBox = { field ->
+                Row(
+                    Modifier.fillMaxSize().clip(CircleShape).background(colors.surfaceContainerHigh)
+                        .padding(start = 16.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Mark(Glyph.Search, colors.onSurfaceVariant, 18.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        if (query.isEmpty()) {
+                            Text("搜索文件名或标签", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
+                        }
+                        field()
+                    }
+                    AnimatedVisibility(
+                        visible = query.isNotEmpty(),
+                        enter = fadeIn() + scaleIn(initialScale = 0.6f),
+                        exit = fadeOut() + scaleOut(targetScale = 0.6f),
+                    ) {
+                        Text(
+                            "$results 项", Modifier.padding(start = 8.dp),
+                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = query.isNotEmpty(),
+                        enter = fadeIn() + scaleIn(initialScale = 0.6f),
+                        exit = fadeOut() + scaleOut(targetScale = 0.6f),
+                    ) {
+                        IconAction(
+                            Glyph.Close, "清除搜索", { onQuery("") },
+                            tint = colors.onSurfaceVariant, size = 40.dp, iconSize = 18.dp,
+                        )
+                    }
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SortChip(sort: MediaSort, onSort: (MediaSort) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    var open by remember { mutableStateOf(false) }
+    Box {
+        FilterChip(
+            selected = sort != MediaSort.Newest,
+            onClick = { open = true },
+            label = { Text(sort.label, maxLines = 1) },
+            leadingIcon = {
+                Mark(Glyph.Sort, if (sort != MediaSort.Newest) colors.onSecondaryContainer else colors.onSurfaceVariant, 16.dp)
+            },
+            shape = CircleShape,
+            colors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = colors.secondaryContainer,
+                selectedLabelColor = colors.onSecondaryContainer,
+            ),
+        )
+        DropdownMenu(open, { open = false }, shape = RoundedCornerShape(18.dp), containerColor = colors.surfaceContainerHigh) {
+            MediaSort.entries.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(option.label, color = if (option == sort) colors.primary else colors.onSurface) },
+                    leadingIcon = {
+                        if (option == sort) Mark(Glyph.Check, colors.primary, 18.dp) else Spacer(Modifier.size(18.dp))
+                    },
+                    onClick = {
+                        open = false
+                        onSort(option)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelectionBar(onClear: () -> Unit, onSelectAll: () -> Unit, onMove: () -> Unit, onDelete: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxSize().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconAction(Glyph.Close, "退出选择", onClear)
+        Spacer(Modifier.weight(1f))
+        IconAction(Glyph.SelectAll, "全选", onSelectAll)
+        IconAction(Glyph.Folder, "移出原件", onMove)
+        IconAction(Glyph.Trash, "删除所选", onDelete, tint = colors.error)
+    }
+}
+
+/**
+ * Grid-level gestures that tiles cannot express on their own: pinch to change the column count, and long-press
+ * then drag to select a range with edge auto-scroll. Runs on the initial pass so it can claim the pointer
+ * before the grid starts scrolling.
+ */
+private fun Modifier.galleryGestures(
+    grid: LazyGridState,
+    registry: TileRegistry,
+    tiles: () -> List<GridTile>,
+    selection: () -> Set<String>,
+    onSelection: (Set<String>) -> Unit,
+    columns: () -> Int,
+    maxColumns: Int,
+    onColumns: (Int) -> Unit,
+    onPinch: (Float) -> Unit,
+    onPinchEnd: () -> Unit,
+    haptics: HapticFeedback,
+    scope: CoroutineScope,
+): Modifier = pointerInput(grid, registry, maxColumns) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        val slop = viewConfiguration.touchSlop
+        val outcome = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+            var result: GridGesture? = null
+            while (result == null) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == down.id }
+                result = when {
+                    event.changes.count { it.pressed } >= 2 -> GridGesture.Pinch
+                    change == null || !change.pressed -> GridGesture.Released
+                    change.isConsumed || (change.position - down.position).getDistance() > slop -> GridGesture.Scrolled
+                    else -> null
+                }
+            }
+            result
+        }
+        when (outcome) {
+            GridGesture.Pinch -> {
+                pinchColumns(columns, maxColumns, onColumns, onPinch, haptics)
+                onPinchEnd()
+            }
+            null -> dragSelect(down, grid, registry, tiles, selection, onSelection, haptics, scope)
+            else -> Unit
+        }
+    }
+}
+
+/**
+ * The grid follows the fingers while pinching. Crossing a step swaps the column count and rescales the new layout
+ * so tiles keep their on-screen size, which makes the change read as one continuous zoom.
+ */
+private suspend fun AwaitPointerEventScope.pinchColumns(
+    columns: () -> Int,
+    maxColumns: Int,
+    onColumns: (Int) -> Unit,
+    onPinch: (Float) -> Unit,
+    haptics: HapticFeedback,
+) {
+    var scale = 1f
+    while (true) {
+        val event = awaitPointerEvent(PointerEventPass.Initial)
+        if (event.changes.none { it.pressed }) break
+        if (event.changes.count { it.pressed } >= 2) {
+            scale *= event.calculateZoom()
+            val current = columns()
+            when {
+                scale > 1.3f && current > MinColumns -> {
+                    onColumns(current - 1)
+                    scale *= (current - 1) / current.toFloat()
+                    haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+                }
+                scale < 0.77f && current < maxColumns -> {
+                    onColumns(current + 1)
+                    scale *= (current + 1) / current.toFloat()
+                    haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+                }
+            }
+            scale = scale.coerceIn(0.7f, 1.45f)
+            onPinch(scale)
+        }
+        event.changes.forEach { if (it.positionChanged()) it.consume() }
+    }
+}
+
+private suspend fun AwaitPointerEventScope.dragSelect(
+    down: PointerInputChange,
+    grid: LazyGridState,
+    registry: TileRegistry,
+    tiles: () -> List<GridTile>,
+    selection: () -> Set<String>,
+    onSelection: (Set<String>) -> Unit,
+    haptics: HapticFeedback,
+    scope: CoroutineScope,
+) {
+    val anchorKey = registry.idAt(down.position) ?: return
+    val anchor = tiles().indexOfFirst { it.key == anchorKey }.takeIf { it >= 0 } ?: return
+    val before = selection()
+    val adding = tiles()[anchor].entry.id !in before
+    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+    var last = anchor
+    fun select(target: Int) {
+        val list = tiles()
+        val range = (minOf(anchor, target)..maxOf(anchor, target)).mapNotNull { list.getOrNull(it)?.entry?.id }
+        onSelection(if (adding) before + range else before - range.toSet())
+    }
+    fun track(position: Offset) {
+        val key = registry.idAt(position) ?: return
+        val index = tiles().indexOfFirst { it.key == key }
+        if (index >= 0 && index != last) {
+            last = index
+            select(index)
+            haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
+        }
+    }
+    select(anchor)
+    var pointer = down.position
+    val zone = 72.dp.toPx()
+    val maxStep = 22.dp.toPx()
+    val autoScroll = scope.launch {
+        while (isActive) {
+            val height = grid.layoutInfo.viewportSize.height.toFloat()
+            val step = when {
+                pointer.y < zone -> -maxStep * (1f - pointer.y / zone).coerceIn(0f, 1f)
+                pointer.y > height - zone -> maxStep * (1f - (height - pointer.y) / zone).coerceIn(0f, 1f)
+                else -> 0f
+            }
+            if (step != 0f) {
+                grid.scrollBy(step)
+                track(pointer)
+            }
+            withFrameNanos { }
+        }
+    }
+    try {
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+            event.changes.forEach { it.consume() }
+            if (!change.pressed) break
+            pointer = change.position
+            track(pointer)
+        }
+    } finally {
+        autoScroll.cancel()
+    }
+}
+
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+internal fun MediaTile(
+    entry: MediaEntry,
+    model: LibraryViewModel,
+    corner: Dp,
+    selected: Boolean,
+    selecting: Boolean,
+    hidden: Boolean,
+    registry: TileRegistry?,
+    tileKey: String,
+    introDelay: Int,
+    nowPlaying: Boolean,
+    playing: Boolean,
+    onClick: () -> Unit,
+    onLongPress: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val appear = remember { Animatable(if (introDelay >= 0) 0f else 1f) }
+    LaunchedEffect(Unit) {
+        if (introDelay >= 0) {
+            delay(introDelay.toLong())
+            appear.animateTo(1f, spring(dampingRatio = 0.75f, stiffness = 260f))
+        }
+    }
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        when {
+            selected -> 0.84f
+            pressed -> 0.95f
+            else -> 1f
+        },
+        spring(dampingRatio = 0.6f, stiffness = 520f),
+        label = "tileScale",
+    )
+    val radius by animateDpAsState(if (selected) corner + 10.dp else corner, Motion.smooth(), label = "tileCorner")
+    val backdrop by animateColorAsState(if (selected) colors.primaryContainer else Color.Transparent, tween(200), label = "tileBackdrop")
+    val shared = LocalSharedTransition.current
+    DisposableEffect(tileKey) { onDispose { registry?.unregister(tileKey) } }
+    Box(
+        modifier
+            .aspectRatio(1f)
+            .graphicsLayer {
+                val progress = appear.value
+                alpha = progress.coerceIn(0f, 1f)
+                translationY = (1f - progress) * 28.dp.toPx()
+                val grow = 0.9f + 0.1f * progress
+                scaleX = grow
+                scaleY = grow
+            }
+            .onPlaced { registry?.register(tileKey, it) }
+            .background(backdrop, RoundedCornerShape(corner))
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClickLabel = if (selecting) "选择" else "预览",
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .semantics {
+                contentDescription = entry.name
+                this.selected = selected
+                if (onLongPress != null) {
+                    onLongClick(label = "多选") {
+                        onLongPress()
+                        true
+                    }
+                }
+            },
+    ) {
+        Box(
+            Modifier.fillMaxSize()
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .then(
+                    if (shared != null) {
+                        with(shared) {
+                            Modifier.sharedElementWithCallerManagedVisibility(
+                                rememberSharedContentState(sharedKey(tileKey)),
+                                visible = !hidden,
+                                boundsTransform = MediaBoundsTransform,
+                            )
+                        }
+                    } else {
+                        Modifier
+                    },
+                )
+                .clip(RoundedCornerShape(radius))
+                .background(colors.surfaceContainerHigh),
+        ) {
+            if (entry.audio) AudioTile(entry, model) else Thumbnail(entry, model)
+            if (entry.video) VideoBadge(entry.duration)
+            androidx.compose.animation.AnimatedVisibility(
+                visible = entry.marked,
+                modifier = Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = if (nowPlaying) 34.dp else 6.dp),
+                enter = scaleIn(spring(dampingRatio = 0.4f, stiffness = 600f), initialScale = 0.2f) + fadeIn(),
+                exit = scaleOut(tween(140), targetScale = 0.2f) + fadeOut(tween(120)),
+            ) {
+                Box(
+                    Modifier.size(22.dp).background(Color.Black.copy(alpha = 0.32f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) { Mark(Glyph.HeartFilled, FavoriteRed, 13.dp, "已收藏") }
+            }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = nowPlaying,
+                modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+                enter = scaleIn(spring(dampingRatio = 0.5f, stiffness = 500f)) + fadeIn(),
+                exit = scaleOut() + fadeOut(),
+            ) {
+                Box(
+                    Modifier.size(24.dp).background(Color.Black.copy(alpha = 0.4f), CircleShape)
+                        .semantics { contentDescription = if (playing) "正在播放" else "已暂停" },
+                    contentAlignment = Alignment.Center,
+                ) { Equalizer(playing, Color.White, Modifier.size(12.dp)) }
+            }
+        }
+        AnimatedVisibility(
+            visible = selecting,
+            modifier = Modifier.align(Alignment.TopStart).padding(7.dp),
+            enter = scaleIn(spring(dampingRatio = 0.55f, stiffness = 600f), initialScale = 0.3f) + fadeIn(),
+            exit = scaleOut(tween(140), targetScale = 0.3f) + fadeOut(tween(120)),
+        ) { SelectionCheck(selected) }
+    }
+}
+
+@Composable
+private fun Thumbnail(entry: MediaEntry, model: LibraryViewModel) {
+    val colors = MaterialTheme.colorScheme
+    val cached = remember(entry.id) { model.cachedThumbnail(entry) }
+    val bitmap by produceState<Bitmap?>(cached, entry.id) {
+        if (value == null && entry.thumbnail) value = model.thumbnail(entry)
+    }
+    val reveal = remember(entry.id) { Animatable(if (cached != null) 1f else 0f) }
+    LaunchedEffect(bitmap) { if (bitmap != null) reveal.animateTo(1f, tween(260)) }
+    val image = bitmap
+    if (image != null) {
+        val painted = remember(image) { image.asImageBitmap() }
+        Image(
+            painted, null,
+            Modifier.fillMaxSize().graphicsLayer { alpha = reveal.value },
+            contentScale = ContentScale.Crop,
+        )
+    } else if (!entry.thumbnail) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Mark(if (entry.video) Glyph.Video else Glyph.Image, colors.onSurfaceVariant.copy(alpha = 0.6f), 26.dp)
+        }
+    }
+}
+
+/** Audio tiles: the cover (or a generated one), with the title over a soft scrim since sound has no picture. */
+@Composable
+private fun BoxScope.AudioTile(entry: MediaEntry, model: LibraryViewModel) {
+    val cached = remember(entry.id) { model.cachedThumbnail(entry) }
+    val bitmap by produceState(cached, entry.id) {
+        if (value == null && entry.thumbnail) value = model.thumbnail(entry)
+    }
+    AlbumArt(entry, bitmap, Modifier.fillMaxSize(), glyphSize = 30.dp)
+    Box(
+        Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(0.55f)
+            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.58f)))),
+    )
+    Column(Modifier.align(Alignment.BottomStart).padding(start = 8.dp, end = 8.dp, bottom = 6.dp)) {
+        val shadow = Shadow(Color.Black.copy(alpha = 0.4f), Offset(0f, 1f), 4f)
+        Text(
+            entry.displayTitle, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelMedium.copy(shadow = shadow),
+        )
+        if (entry.duration > 0) {
+            Text(
+                durationLabel(entry.duration), color = Color.White.copy(alpha = 0.82f),
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum", shadow = shadow),
+            )
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.VideoBadge(duration: Long) {
+    Box(
+        Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(0.42f)
+            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.5f)))),
+    )
+    Row(
+        Modifier.align(Alignment.BottomEnd).padding(end = 7.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Mark(Glyph.Play, Color.White, 11.dp)
+        if (duration > 0) {
+            Spacer(Modifier.width(3.dp))
+            Text(
+                durationLabel(duration),
+                color = Color.White,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFeatureSettings = "tnum",
+                    shadow = Shadow(Color.Black.copy(alpha = 0.4f), Offset(0f, 1f), 4f),
+                ),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SelectionCheck(selected: Boolean, ring: Color = Color.White) {
+    val colors = MaterialTheme.colorScheme
+    val fill by animateColorAsState(
+        if (selected) colors.primary else if (ring == Color.White) Color.Black.copy(alpha = 0.2f) else Color.Transparent,
+        tween(160), label = "checkFill",
+    )
+    val edge by animateColorAsState(if (selected) colors.primary else ring, tween(160), label = "checkRing")
+    Box(
+        Modifier.size(24.dp).background(fill, CircleShape).border(2.dp, edge, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        AnimatedVisibility(
+            visible = selected,
+            enter = scaleIn(spring(dampingRatio = 0.45f, stiffness = 700f), initialScale = 0.2f) + fadeIn(),
+            exit = scaleOut(tween(120), targetScale = 0.2f) + fadeOut(tween(100)),
+        ) { Mark(Glyph.Check, colors.onPrimary, 16.dp) }
+    }
+}
+
+@Composable
+private fun SkeletonGrid(columns: Int, corner: Dp, spacing: Dp) {
+    val colors = MaterialTheme.colorScheme
+    val transition = rememberInfiniteTransition(label = "skeleton")
+    val pulse by transition.animateFloat(
+        initialValue = 0.4f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(850, easing = Motion.Standard), RepeatMode.Reverse),
+        label = "skeletonPulse",
+    )
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns),
+        userScrollEnabled = false,
+        contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(spacing),
+        verticalArrangement = Arrangement.spacedBy(spacing),
+        modifier = Modifier.fillMaxSize().clearAndSetSemantics { },
+    ) {
+        items(columns * 7) { index ->
+            Box(
+                Modifier.aspectRatio(1f)
+                    .graphicsLayer { alpha = (pulse - (index % columns) * 0.08f).coerceIn(0.3f, 1f) }
+                    .clip(RoundedCornerShape(corner))
+                    .background(colors.surfaceContainerHigh),
+            )
+        }
+    }
+}
+
+@Composable
+private fun GalleryMessage(
+    glyph: Glyph,
+    title: String,
+    detail: String,
+    illustration: Boolean = false,
+    action: (@Composable () -> Unit)? = null,
+) {
+    val colors = MaterialTheme.colorScheme
+    Column(
+        Modifier.fillMaxSize().padding(horizontal = 32.dp).padding(bottom = 120.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        if (illustration) {
+            FloatingCards()
+        } else {
+            GlyphBadge(glyph, colors.primary, size = 72.dp, iconSize = 34.dp)
+        }
+        Spacer(Modifier.height(24.dp))
+        Text(title, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
+        Text(
+            detail, Modifier.padding(top = 8.dp).widthIn(max = 320.dp),
+            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,
+        )
+        if (action != null) {
+            Spacer(Modifier.height(20.dp))
+            action()
+        }
+    }
+}
+
+/** Empty-library illustration: three photo cards drifting gently, drawn with theme colours. */
+@Composable
+internal fun FloatingCards() {
+    val colors = MaterialTheme.colorScheme
+    val transition = rememberInfiniteTransition(label = "emptyCards")
+    val drift by transition.animateFloat(
+        initialValue = 0f, targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(2600, easing = Motion.Standard), RepeatMode.Reverse),
+        label = "drift",
+    )
+    Box(Modifier.size(width = 200.dp, height = 150.dp).clearAndSetSemantics { }, contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.offset(x = (-44).dp, y = 10.dp)
+                .graphicsLayer {
+                    rotationZ = -13f
+                    translationY = -5.dp.toPx() * drift
+                }
+                .size(width = 84.dp, height = 104.dp)
+                .background(colors.tertiaryContainer, RoundedCornerShape(22.dp)),
+        )
+        Box(
+            Modifier.offset(x = 44.dp, y = 12.dp)
+                .graphicsLayer {
+                    rotationZ = 11f
+                    translationY = -6.dp.toPx() * (1f - drift)
+                }
+                .size(width = 84.dp, height = 104.dp)
+                .background(colors.secondaryContainer, RoundedCornerShape(22.dp)),
+        )
+        Box(
+            Modifier.graphicsLayer { translationY = -8.dp.toPx() * drift }
+                .size(width = 100.dp, height = 120.dp)
+                .shadow(10.dp, RoundedCornerShape(24.dp))
+                .background(colors.primaryContainer, RoundedCornerShape(24.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Mark(Glyph.Image, colors.onPrimaryContainer, 42.dp)
+            Text(
+                "+",
+                Modifier.align(Alignment.BottomEnd).padding(10.dp),
+                color = colors.onPrimaryContainer,
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+            )
+        }
+    }
+}

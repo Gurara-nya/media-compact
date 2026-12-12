@@ -2,12 +2,27 @@ package com.mediacompact.app
 
 import android.content.pm.ActivityInfo
 import android.net.Uri
+import android.os.PowerManager
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -15,23 +30,26 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -41,10 +59,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -53,17 +73,27 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -77,6 +107,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -87,19 +118,28 @@ import kotlin.math.roundToLong
 
 private val PlayerText = Color(0xFFF6F7FF)
 private val PlayerSubtle = Color(0xFFC4CBDF)
-private val PlayerPanel = Color(0xED1B1F2D)
-private val PlayerAccent = Color(0xFFA8BBFF)
+private val PlayerMenu = Color(0xF51B1F2B)
+private val PlayerAccent = Color(0xFFB5C3FF)
+private val PlayerMarker = Color(0xFFFFCF85)
 private const val JUMP_MS = 10_000L
 
+/**
+ * Video playback inside the viewer. [poster] is drawn over the surface until the first frame renders, so the
+ * picture never flashes black; [previous] and [next] follow the videos in the gallery's current order.
+ */
 @Composable
 internal fun VideoPreview(
     entry: MediaEntry,
     model: LibraryViewModel,
+    previous: MediaEntry?,
+    next: MediaEntry?,
+    onOpen: (MediaEntry) -> Unit,
     onClose: () -> Unit,
     onMove: () -> Unit,
     onRemove: () -> Unit,
     onExport: () -> Unit,
     onEditTags: () -> Unit,
+    poster: @Composable () -> Unit,
 ) {
     val activity = LocalActivity.current
     var fullScreen by rememberSaveable { mutableStateOf(false) }
@@ -120,7 +160,8 @@ internal fun VideoPreview(
     }
 
     PreviewSystemBars(fullScreen)
-    BackHandler(onBack = ::back)
+    // Leaving full screen is local; closing goes through the viewer so the back gesture can shrink the page.
+    BackHandler(enabled = fullScreen, onBack = ::exitFullScreen)
     DisposableEffect(activity) {
         onDispose { if (forcedLandscape) activity?.requestedOrientation = originalOrientation }
     }
@@ -129,9 +170,12 @@ internal fun VideoPreview(
         val start by produceState<VideoStart?>(null) { value = model.videoStart(entry) }
         val ready = start
         if (ready == null) {
-            Box(Modifier.fillMaxSize().background(Color.Black)) {
-                CircularProgressIndicator(Modifier.align(Alignment.Center).size(30.dp), color = PlayerAccent, strokeWidth = 3.dp)
-                VideoHeader(entry, fullScreen, ::back, { model.toggleMarked(entry) }, onEditTags, onMove, onRemove, onExport)
+            Box(Modifier.fillMaxSize()) {
+                poster()
+                VideoHeader(
+                    entry = entry, fullScreen = fullScreen, onBack = ::back, onMark = { model.toggleMarked(entry) },
+                    onEditTags = onEditTags, onMove = onMove, onRemove = onRemove, onExport = onExport,
+                )
             }
         } else {
             VideoSession(
@@ -139,6 +183,9 @@ internal fun VideoPreview(
                 model = model,
                 start = ready,
                 options = VideoOptions(speed, muted, fill, fullScreen),
+                previous = previous,
+                next = next,
+                onOpen = onOpen,
                 onSpeed = { speed = it },
                 onMute = { muted = !muted },
                 onFit = { fill = !fill },
@@ -153,6 +200,7 @@ internal fun VideoPreview(
                 onRemove = onRemove,
                 onExport = onExport,
                 onEditTags = onEditTags,
+                poster = poster,
             )
         }
     }
@@ -170,6 +218,8 @@ private data class VideoStatus(
     val finished: Boolean = false,
     val failed: Boolean = false,
     val seekable: Boolean = false,
+    val width: Int = 0,
+    val height: Int = 0,
 )
 
 private fun Player.videoStatus() = VideoStatus(
@@ -181,6 +231,8 @@ private fun Player.videoStatus() = VideoStatus(
     finished = playbackState == Player.STATE_ENDED,
     failed = playerError != null,
     seekable = isCurrentMediaItemSeekable,
+    width = (videoSize.width * videoSize.pixelWidthHeightRatio).toInt(),
+    height = videoSize.height,
 )
 
 @OptIn(UnstableApi::class)
@@ -191,6 +243,9 @@ private fun VideoSession(
     model: LibraryViewModel,
     start: VideoStart,
     options: VideoOptions,
+    previous: MediaEntry?,
+    next: MediaEntry?,
+    onOpen: (MediaEntry) -> Unit,
     onSpeed: (Float) -> Unit,
     onMute: () -> Unit,
     onFit: () -> Unit,
@@ -201,23 +256,29 @@ private fun VideoSession(
     onRemove: () -> Unit,
     onExport: () -> Unit,
     onEditTags: () -> Unit,
+    poster: @Composable () -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
     val activity = LocalActivity.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val haptics = LocalHapticFeedback.current
+    val settings by model.settings.collectAsState()
+    val headphones by rememberHeadphonesConnected()
     val player = remember {
         ExoPlayer.Builder(context).build().apply {
             setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
             setHandleAudioBecomingNoisy(true)
-            volume = if (options.muted) 0f else 1f
+            volume = if (options.muted || (settings.muteWithoutHeadphones && !headphones)) 0f else 1f
             setPlaybackSpeed(options.speed)
-            val source = DataSource.Factory { VaultDataSource(model.library, entry) }
-            val media = MediaItem.Builder().setUri(Uri.fromParts("vault", entry.id, null)).setMimeType(entry.mime).build()
+            val source = if (entry.local) DefaultDataSource.Factory(context) else DataSource.Factory { VaultDataSource(model.library, entry) }
+            val uri = if (entry.local) LocalFiles.uri(entry) else Uri.fromParts("vault", entry.id, null)
+            val media = MediaItem.Builder().setUri(uri).setMimeType(entry.mime).build()
             setMediaSource(ProgressiveMediaSource.Factory(source).createMediaSource(media), start.positionMs)
         }
     }
     var status by remember(player) { mutableStateOf(player.videoStatus()) }
+    var firstFrame by remember(player) { mutableStateOf(false) }
     var controls by remember(player) { mutableStateOf(true) }
     var interaction by remember(player) { mutableIntStateOf(0) }
     var scrub by remember(player) { mutableStateOf<Float?>(null) }
@@ -234,7 +295,21 @@ private fun VideoSession(
     var markerList by remember(player) { mutableStateOf(false) }
     var markerDraft by remember(player) { mutableStateOf<MarkerDraft?>(null) }
     var lastSaved by remember(player) { mutableLongStateOf(start.positionMs) }
-    var jumpHint by remember(player) { mutableStateOf(0) }
+    var jumpHint by remember(player) { mutableIntStateOf(0) }
+    var jumpSide by remember(player) { mutableIntStateOf(1) }
+    val currentSettings by rememberUpdatedState(settings)
+    // Without headphones the video can be held silent; the user may still choose the speaker for this video.
+    var speakerAllowed by remember(player) { mutableStateOf(false) }
+    var muteWarning by remember(player) { mutableStateOf(false) }
+    val guarded = settings.muteWithoutHeadphones && !headphones && !speakerAllowed && !options.muted
+    val silent = options.muted || guarded
+    val currentSilent by rememberUpdatedState(silent)
+    val power = remember { context.getSystemService(PowerManager::class.java) }
+    val currentOptions by rememberUpdatedState(options)
+    val pip = LocalPip.current
+    val floating = pip?.active == true
+    // Set while the background service plays this video's sound, until the app comes back and takes it over again.
+    val handedOff = remember(player) { booleanArrayOf(false) }
 
     fun reveal() {
         controls = true
@@ -261,6 +336,7 @@ private fun VideoSession(
             val target = (player.currentPosition + direction * JUMP_MS).coerceIn(0, player.duration)
             player.seekTo(target)
             jumpHint = direction
+            jumpSide = direction
         }
         reveal()
     }
@@ -284,16 +360,44 @@ private fun VideoSession(
                 status = player.videoStatus()
                 if (events.contains(Player.EVENT_POSITION_DISCONTINUITY) || !player.isPlaying) savePosition()
             }
+
+            override fun onRenderedFirstFrame() {
+                firstFrame = true
+            }
         }
+        // Pausing waits for ON_STOP, not ON_PAUSE: a floating window or a dialog on top must not stop the video.
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                fastHold = false
-                player.pause()
-                savePosition()
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    fastHold = false
+                    if (activity?.isChangingConfigurations == true) return@LifecycleEventObserver
+                    // A floating window that was closed stops the video; leaving the app hands the sound over.
+                    // The screen turning off while the window floats is not closing it.
+                    val closedWindow = pip?.floated == true && power?.isInteractive != false
+                    if (closedWindow) pip.floated = false
+                    val keepSound = currentSettings.backgroundVideo && !currentSilent && player.isPlaying
+                    if (!closedWindow && keepSound) {
+                        handedOff[0] = true
+                        model.music.handOff(entry, player.currentPosition.coerceAtLeast(0), currentOptions.speed)
+                    }
+                    player.pause()
+                    savePosition()
+                }
+                // Coming back takes the sound over again, unless the app locked meanwhile and this viewer is about to
+                // close: then the background service simply keeps playing.
+                Lifecycle.Event.ON_START -> if (handedOff[0] && model.showing(entry)) {
+                    handedOff[0] = false
+                    model.music.takeBack(entry.id)?.let { (position, playing) ->
+                        player.seekTo(position)
+                        if (playing) player.play()
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycle.addObserver(observer)
         player.addListener(listener)
+        model.music.takeBack(entry.id)?.let { (position, _) -> player.seekTo(position) }
         player.prepare()
         player.play()
         onDispose {
@@ -302,6 +406,14 @@ private fun VideoSession(
             savePosition()
             player.release()
         }
+    }
+
+    // Connect to the background service ahead of time, so the hand-over on leaving the app starts at once.
+    LaunchedEffect(settings.backgroundVideo) { if (settings.backgroundVideo) model.music.warmUp() }
+
+    DisposableEffect(pip, status.playing, status.width, status.height, settings.autoPip) {
+        pip?.offer(PipVideo(status.width, status.height, status.playing) { togglePlayback() }, settings.autoPip)
+        onDispose { pip?.offer(null, false) }
     }
 
     DisposableEffect(activity, status.playing) {
@@ -313,9 +425,18 @@ private fun VideoSession(
         onDispose { if (keepAwake) window?.clearFlags(keepScreen) }
     }
 
-    LaunchedEffect(player, options.speed, options.muted, fastHold) {
+    LaunchedEffect(player, options.speed, silent, fastHold) {
         player.setPlaybackSpeed(if (fastHold) maxOf(2f, options.speed) else options.speed)
-        player.volume = if (options.muted) 0f else 1f
+        player.volume = if (silent) 0f else 1f
+    }
+
+    LaunchedEffect(guarded) {
+        muteWarning = guarded
+        if (guarded) {
+            haptics.performHapticFeedback(HapticFeedbackType.Reject)
+            delay(5_000)
+            muteWarning = false
+        }
     }
 
     LaunchedEffect(player, status.playing) {
@@ -343,17 +464,23 @@ private fun VideoSession(
     }
 
     val canSeek = status.seekable && status.duration > 0
-    val show = !locked && (controls || !status.playing || status.failed || status.finished)
+    // In the floating window only the picture shows; its own buttons play and pause.
+    val show = !floating && !locked && (controls || !status.playing || status.failed || status.finished)
+    val scrubbing = scrub != null || dragPosition != null
     val markerPositions = remember(markers, status.duration) {
         if (status.duration > 0) markers.map { fraction(it.timeMs, status.duration) }.distinct() else emptyList()
     }
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(Modifier.fillMaxSize()) {
         AndroidView(
             factory = { viewContext -> PlayerView(viewContext).apply { useController = false; this.player = player } },
             modifier = Modifier.fillMaxSize(),
             update = { it.resizeMode = if (options.fill) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT },
             onRelease = { it.player = null },
         )
+        val posterAlpha by animateFloatAsState(if (firstFrame) 0f else 1f, tween(220), label = "posterFade")
+        if (posterAlpha > 0f) {
+            Box(Modifier.fillMaxSize().graphicsLayer { alpha = posterAlpha }) { poster() }
+        }
         if (!locked) {
             Box(Modifier.fillMaxSize().pointerInput(player) {
                 detectTapGestures(
@@ -397,47 +524,92 @@ private fun VideoSession(
             })
         }
 
-        if (show) {
-            VideoHeader(entry, options.fullScreen, onBack, { model.toggleMarked(entry) }, onEditTags, onMove, onRemove, onExport) {
-                mediaMenu = it
-                reveal()
-            }
-            if (dragPosition == null && !fastHold) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
-                when {
-                    status.failed -> {
-                        Text("无法播放这段视频", color = PlayerText, style = MaterialTheme.typography.titleMedium)
-                        TextButton(onClick = ::togglePlayback) { Text("重试", color = PlayerAccent) }
-                    }
-                    status.buffering && scrub == null -> CircularProgressIndicator(Modifier.size(32.dp), color = PlayerAccent, strokeWidth = 3.dp)
-                    else -> Row(horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
-                        VideoCircle(Glyph.Rewind, "后退 10 秒", canSeek) { jump(-1) }
-                        VideoCircle(
-                            if (status.playing) Glyph.Pause else Glyph.Play,
-                            if (status.playing) "暂停" else if (status.finished) "重播" else "播放",
-                            size = 64.dp, prominent = true, onClick = ::togglePlayback,
+        AnimatedVisibility(
+            visible = jumpHint != 0 && !floating,
+            modifier = Modifier.fillMaxSize(),
+            enter = fadeIn(tween(90)),
+            exit = fadeOut(tween(380)),
+            label = "jumpHint",
+        ) {
+            val left = jumpSide < 0
+            Box(Modifier.fillMaxSize()) {
+                Box(
+                    Modifier.align(if (left) Alignment.CenterStart else Alignment.CenterEnd)
+                        .fillMaxHeight().fillMaxWidth(0.36f)
+                        .clip(
+                            if (left) RoundedCornerShape(topEndPercent = 100, bottomEndPercent = 100)
+                            else RoundedCornerShape(topStartPercent = 100, bottomStartPercent = 100),
                         )
-                        VideoCircle(Glyph.Forward, "前进 10 秒", canSeek) { jump(1) }
+                        .background(Color.White.copy(alpha = 0.1f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Mark(if (left) Glyph.Rewind else Glyph.Forward, PlayerText, 30.dp)
+                        Spacer(Modifier.height(6.dp))
+                        Text(if (left) "−10 秒" else "+10 秒", color = PlayerText, style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
+        }
 
-            val duration = status.duration
-            val position = dragPosition ?: scrub?.let { (it.toDouble() * duration).roundToLong() } ?: status.position
-            Surface(
-                modifier = Modifier.align(Alignment.BottomCenter).widthIn(max = 700.dp)
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                    .fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                color = PlayerPanel, contentColor = PlayerText, shape = RoundedCornerShape(23.dp),
-            ) {
-                Column(Modifier.padding(horizontal = 15.dp, vertical = 5.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text(durationLabel(position), style = MaterialTheme.typography.labelLarge)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            VideoTool(Glyph.Add, "添加时间标记", enabled = status.duration > 0 && !status.failed, onClick = ::addMarker)
-                            VideoTool(Glyph.Bookmark, "时间标记列表") { markerList = true; reveal() }
+        AnimatedVisibility(
+            visible = show,
+            modifier = Modifier.fillMaxSize(),
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(260)),
+            label = "videoControls",
+        ) {
+            Box(Modifier.fillMaxSize()) {
+                VideoHeader(
+                    entry = entry, fullScreen = options.fullScreen, onBack = onBack, onMark = { model.toggleMarked(entry) },
+                    onEditTags = onEditTags, onMove = onMove, onRemove = onRemove, onExport = onExport,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                    onMenuChange = {
+                        mediaMenu = it
+                        reveal()
+                    },
+                )
+                if (dragPosition == null && !fastHold) {
+                    Box(Modifier.align(Alignment.Center)) {
+                        when {
+                            status.failed -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("无法播放这段视频", color = PlayerText, style = MaterialTheme.typography.titleMedium)
+                                Spacer(Modifier.height(12.dp))
+                                FilledTonalButton(onClick = ::togglePlayback) { Text("重试") }
+                            }
+                            status.buffering && scrub == null -> LoadingIndicator(Modifier.size(64.dp), color = PlayerText)
+                            else -> Row(horizontalArrangement = Arrangement.spacedBy(28.dp), verticalAlignment = Alignment.CenterVertically) {
+                                SkipButton(Glyph.Rewind, "后退 10 秒", canSeek) { jump(-1) }
+                                PlayPauseButton(status.playing, status.finished, ::togglePlayback)
+                                SkipButton(Glyph.Forward, "前进 10 秒", canSeek) { jump(1) }
+                            }
                         }
-                        Text(if (duration > 0) durationLabel(duration) else "—", color = PlayerSubtle,
-                            style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                val duration = status.duration
+                val position = dragPosition ?: scrub?.let { (it.toDouble() * duration).roundToLong() } ?: status.position
+                Column(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f), Color.Black.copy(alpha = 0.78f))))
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                        .padding(start = 8.dp, end = 8.dp, top = 40.dp, bottom = 4.dp),
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(durationLabel(position), color = PlayerText, style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
+                        Spacer(Modifier.weight(1f))
+                        if (!entry.local) {
+                            VideoTool(Glyph.Flag, "添加时间标记", enabled = status.duration > 0 && !status.failed, size = 40.dp, onClick = ::addMarker)
+                            VideoTool(Glyph.ListBullets, "时间标记列表", size = 40.dp) {
+                                markerList = true
+                                reveal()
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            if (duration > 0) durationLabel(duration) else "—", color = PlayerSubtle,
+                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        )
                     }
                     Slider(
                         value = fraction(position, duration),
@@ -448,60 +620,99 @@ private fun VideoSession(
                             reveal()
                         },
                         enabled = canSeek,
-                        modifier = Modifier.fillMaxWidth().height(42.dp).semantics { contentDescription = "播放进度" },
-                        thumb = { Box(Modifier.size(13.dp).clip(CircleShape).background(PlayerText)) },
-                        track = { slider -> VideoTrack(slider.value, fraction(status.buffered, duration), markerPositions) },
+                        modifier = Modifier.fillMaxWidth().height(36.dp).padding(horizontal = 4.dp).semantics { contentDescription = "播放进度" },
+                        thumb = { VideoThumb(scrubbing) },
+                        track = { slider -> VideoTrack(slider.value, fraction(status.buffered, duration), markerPositions, scrubbing) },
                     )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        VideoTool(Glyph.Previous, "上一个视频", start.previous != null, Modifier.weight(1f)) { start.previous?.let(model::open) }
-                        VideoTool(Glyph.Next, "下一个视频", start.next != null, Modifier.weight(1f)) { start.next?.let(model::open) }
-                        Box(Modifier.weight(1.2f), contentAlignment = Alignment.Center) {
-                            TextButton(onClick = { speedMenu = true; reveal() }, contentPadding = PaddingValues(0.dp)) {
-                                Text(speedLabel(options.speed), color = PlayerText, modifier = Modifier.semantics { contentDescription = "播放倍速" })
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        VideoTool(Glyph.Previous, "上一个视频", previous != null) { previous?.let(onOpen) }
+                        VideoTool(Glyph.Next, "下一个视频", next != null) { next?.let(onOpen) }
+                        Spacer(Modifier.weight(1f))
+                        Box {
+                            TextButton(
+                                onClick = { speedMenu = true; reveal() },
+                                contentPadding = PaddingValues(horizontal = 12.dp),
+                            ) {
+                                Text(
+                                    speedLabel(options.speed),
+                                    color = if (options.speed != 1f) PlayerAccent else PlayerText,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    modifier = Modifier.semantics { contentDescription = "播放倍速" },
+                                )
                             }
-                            DropdownMenu(speedMenu, { speedMenu = false; reveal() }, shape = RoundedCornerShape(18.dp)) {
+                            DropdownMenu(
+                                speedMenu, { speedMenu = false; reveal() },
+                                shape = RoundedCornerShape(18.dp), containerColor = PlayerMenu,
+                            ) {
                                 listOf(.5f, .75f, 1f, 1.25f, 1.5f, 2f).forEach { speed ->
-                                    DropdownMenuItem(text = { Text(speedLabel(speed)) }, onClick = {
-                                        speedMenu = false
-                                        onSpeed(speed)
-                                        reveal()
-                                    })
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(speedLabel(speed), color = if (speed == options.speed) PlayerAccent else PlayerText)
+                                        },
+                                        onClick = {
+                                            speedMenu = false
+                                            onSpeed(speed)
+                                            reveal()
+                                        },
+                                    )
                                 }
                             }
                         }
-                        VideoTool(if (options.muted) Glyph.Muted else Glyph.Sound, if (options.muted) "取消静音" else "静音",
-                            modifier = Modifier.weight(1f)) {
-                            onMute()
+                        VideoTool(
+                            if (silent) Glyph.Muted else Glyph.Sound,
+                            when {
+                                guarded -> "未连接耳机，点按改为外放"
+                                options.muted -> "取消静音"
+                                else -> "静音"
+                            },
+                        ) {
+                            if (guarded) speakerAllowed = true else onMute()
                             reveal()
                         }
-                        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        Box {
                             VideoTool(Glyph.Display, "画面设置") { displayMenu = true; reveal() }
-                            DropdownMenu(displayMenu, { displayMenu = false; reveal() }, shape = RoundedCornerShape(18.dp)) {
-                                DropdownMenuItem(text = { Text(if (options.fill) "适应画面" else "填满屏幕") }, onClick = {
+                            DropdownMenu(
+                                displayMenu, { displayMenu = false; reveal() },
+                                shape = RoundedCornerShape(18.dp), containerColor = PlayerMenu,
+                            ) {
+                                @Composable
+                                fun option(glyph: Glyph, label: String, action: () -> Unit) = DropdownMenuItem(
+                                    text = { Text(label, color = PlayerText) },
+                                    leadingIcon = { Mark(glyph, PlayerSubtle, 20.dp) },
+                                    onClick = action,
+                                )
+                                option(Glyph.Display, if (options.fill) "适应画面" else "填满屏幕") {
                                     displayMenu = false
                                     onFit()
                                     reveal()
-                                })
-                                DropdownMenuItem(text = { Text("横屏播放") }, onClick = {
+                                }
+                                option(Glyph.Fullscreen, "横屏播放") {
                                     displayMenu = false
                                     onLandscape()
                                     reveal()
-                                })
-                                DropdownMenuItem(text = { Text("音轨与字幕") }, onClick = {
+                                }
+                                option(Glyph.ListBullets, "音轨与字幕") {
                                     displayMenu = false
                                     tracksDialog = true
                                     reveal()
-                                })
-                                DropdownMenuItem(text = { Text("锁定触控") }, onClick = {
+                                }
+                                option(Glyph.Lock, "锁定触控") {
                                     displayMenu = false
                                     locked = true
                                     fastHold = false
                                     dragPosition = null
-                                })
+                                }
                             }
                         }
-                        VideoTool(if (options.fullScreen) Glyph.ExitFullscreen else Glyph.Fullscreen,
-                            if (options.fullScreen) "退出全屏" else "全屏播放", modifier = Modifier.weight(1f)) {
+                        if (pip?.supported == true) {
+                            VideoTool(Glyph.Pip, "小窗播放") {
+                                if (!pip.enter()) model.notify("暂时无法切换到小窗")
+                            }
+                        }
+                        VideoTool(
+                            if (options.fullScreen) Glyph.ExitFullscreen else Glyph.Fullscreen,
+                            if (options.fullScreen) "退出全屏" else "全屏播放",
+                        ) {
                             onFullScreen()
                             reveal()
                         }
@@ -510,31 +721,73 @@ private fun VideoSession(
             }
         }
 
-        if (locked) {
+        AnimatedVisibility(
+            visible = locked && !floating,
+            modifier = Modifier.align(Alignment.BottomEnd)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                .padding(16.dp),
+            enter = fadeIn() + scaleIn(initialScale = 0.8f),
+            exit = fadeOut() + scaleOut(targetScale = 0.8f),
+            label = "unlock",
+        ) {
             Surface(
-                modifier = Modifier.align(Alignment.BottomEnd)
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                    .padding(16.dp),
-                color = PlayerPanel, shape = CircleShape,
+                onClick = { locked = false; reveal() },
+                color = Color.Black.copy(alpha = 0.55f), contentColor = PlayerText, shape = CircleShape,
             ) {
-                TextButton(onClick = { locked = false; reveal() }) { Text("解除触控锁", color = PlayerText) }
+                Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Mark(Glyph.Unlock, PlayerText, 18.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("解除触控锁", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = muteWarning && guarded && !floating,
+            modifier = Modifier.align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .padding(top = 64.dp, start = 16.dp, end = 16.dp),
+            enter = slideInVertically(spring(dampingRatio = 0.8f, stiffness = 500f)) { -it } + fadeIn(tween(160)),
+            exit = slideOutVertically(tween(200)) { -it } + fadeOut(tween(160)),
+            label = "muteWarning",
+        ) {
+            Surface(color = Color.Black.copy(alpha = 0.72f), contentColor = PlayerText, shape = CircleShape) {
+                Row(Modifier.padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Mark(Glyph.Muted, PlayerMarker, 18.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("未连接耳机，已静音播放", style = MaterialTheme.typography.labelLarge)
+                    Spacer(Modifier.width(4.dp))
+                    TextButton(onClick = {
+                        speakerAllowed = true
+                        muteWarning = false
+                    }) { Text("外放", color = PlayerAccent, style = MaterialTheme.typography.labelLarge) }
+                }
             }
         }
 
         val preview = dragPosition?.let { durationLabel(it) } ?: if (fastHold) "2× 快播" else null
-        if (preview != null) {
-            Surface(Modifier.align(Alignment.Center), color = PlayerPanel, contentColor = PlayerText, shape = CircleShape) {
-                Text(preview, Modifier.padding(horizontal = 20.dp, vertical = 10.dp), style = MaterialTheme.typography.titleMedium)
-            }
-        }
-
-        if (jumpHint != 0) {
-            Surface(
-                modifier = Modifier.align(if (jumpHint < 0) Alignment.CenterStart else Alignment.CenterEnd).padding(horizontal = 18.dp),
-                color = PlayerPanel, contentColor = PlayerText, shape = CircleShape,
-            ) {
-                Text(if (jumpHint < 0) "−10 秒" else "+10 秒", Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
-                    style = MaterialTheme.typography.labelMedium)
+        val shownPreview = remember { arrayOf("") }
+        if (preview != null) shownPreview[0] = preview
+        val delta = dragPosition?.let { it - dragStart }
+        AnimatedVisibility(
+            visible = preview != null && !floating,
+            modifier = Modifier.align(Alignment.Center),
+            enter = fadeIn(tween(120)) + scaleIn(initialScale = 0.85f),
+            exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.92f),
+            label = "seekPreview",
+        ) {
+            Surface(color = Color.Black.copy(alpha = 0.6f), contentColor = PlayerText, shape = CircleShape) {
+                Row(Modifier.padding(horizontal = 20.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(shownPreview[0], style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"))
+                    if (delta != null) {
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            (if (delta < 0) "−" else "+") + durationLabel(abs(delta)),
+                            color = PlayerSubtle,
+                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        )
+                    }
+                }
             }
         }
     }
@@ -566,18 +819,69 @@ private fun VideoSession(
 private fun fraction(value: Long, duration: Long) = if (duration > 0) (value.toDouble() / duration).toFloat().coerceIn(0f, 1f) else 0f
 
 @Composable
-private fun VideoTrack(position: Float, buffered: Float, markers: List<Float>) {
-    Box(Modifier.fillMaxWidth().height(12.dp), contentAlignment = Alignment.CenterStart) {
-        Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(Color(0xFF414A60))) {
-            Box(Modifier.fillMaxWidth(buffered).height(4.dp).background(Color(0xFF68738F)))
-            Box(Modifier.fillMaxWidth(position).height(4.dp).background(PlayerAccent))
+private fun VideoTrack(position: Float, buffered: Float, markers: List<Float>, active: Boolean) {
+    val thickness by animateDpAsState(if (active) 8.dp else 4.dp, spring(dampingRatio = 0.7f, stiffness = 700f), label = "trackHeight")
+    Canvas(Modifier.fillMaxWidth().height(18.dp)) {
+        val height = thickness.toPx()
+        val top = (size.height - height) / 2f
+        val radius = CornerRadius(height / 2f)
+        drawRoundRect(Color.White.copy(alpha = 0.22f), Offset(0f, top), Size(size.width, height), radius)
+        drawRoundRect(Color.White.copy(alpha = 0.4f), Offset(0f, top), Size(size.width * buffered, height), radius)
+        drawRoundRect(PlayerAccent, Offset(0f, top), Size(size.width * position, height), radius)
+        markers.forEach { marker ->
+            drawCircle(PlayerMarker, 2.6.dp.toPx(), Offset(size.width * marker, top - 5.dp.toPx()))
         }
-        if (markers.isNotEmpty()) Canvas(Modifier.matchParentSize()) {
-            markers.forEach { position ->
-                val x = size.width * position
-                drawLine(Color(0xFFFFCF85), Offset(x, 2.dp.toPx()), Offset(x, size.height - 2.dp.toPx()), 2.dp.toPx())
-            }
+    }
+}
+
+@Composable
+private fun VideoThumb(active: Boolean) {
+    val diameter by animateDpAsState(if (active) 20.dp else 14.dp, spring(dampingRatio = 0.5f, stiffness = 650f), label = "thumbSize")
+    Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(diameter).shadow(4.dp, CircleShape).background(PlayerText, CircleShape))
+    }
+}
+
+@Composable
+private fun PlayPauseButton(playing: Boolean, finished: Boolean, onClick: () -> Unit) {
+    val label = if (playing) "暂停" else if (finished) "重播" else "播放"
+    Box(
+        Modifier.size(76.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.36f))
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        AnimatedContent(
+            targetState = when {
+                playing -> Glyph.Pause
+                finished -> Glyph.Refresh
+                else -> Glyph.Play
+            },
+            transitionSpec = {
+                (scaleIn(spring(dampingRatio = 0.55f, stiffness = 700f), initialScale = 0.6f) + fadeIn(tween(120))) togetherWith
+                    (scaleOut(tween(120), targetScale = 0.6f) + fadeOut(tween(100)))
+            },
+            label = "playPause",
+        ) { glyph ->
+            Mark(glyph, PlayerText, 36.dp, modifier = if (glyph == Glyph.Play) Modifier.offset(x = 2.dp) else Modifier)
         }
+    }
+}
+
+@Composable
+private fun SkipButton(glyph: Glyph, label: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.size(56.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.28f))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label }
+            .alpha(if (enabled) 1f else 0.4f),
+        contentAlignment = Alignment.Center,
+    ) {
+        Mark(glyph, PlayerText, 32.dp)
+        Text(
+            "10", color = PlayerText, modifier = Modifier.padding(top = 3.dp),
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+        )
     }
 }
 
@@ -591,72 +895,57 @@ private fun VideoHeader(
     onMove: () -> Unit,
     onRemove: () -> Unit,
     onExport: () -> Unit,
+    modifier: Modifier = Modifier,
     onMenuChange: (Boolean) -> Unit = {},
 ) {
     Row(
-        Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0xC8000000), Color.Transparent)))
+        modifier.fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.62f), Color.Black.copy(alpha = 0.22f), Color.Transparent)))
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-            .padding(horizontal = 10.dp, vertical = 7.dp),
+            .padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 24.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconButton(onClick = onBack) { Mark(Glyph.Back, PlayerText, 22.dp, if (fullScreen) "返回普通播放" else "返回媒体库") }
-        Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
-            Text(entry.name, color = PlayerText, style = MaterialTheme.typography.titleMedium,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        IconAction(Glyph.Back, if (fullScreen) "返回普通播放" else "返回", onBack, tint = PlayerText)
+        Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
+            Text(
+                entry.name, color = PlayerText, style = MaterialTheme.typography.titleMedium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
             TagLine(entry.tags, PlayerAccent)
         }
-        MediaActions(entry, onMark, onEditTags, onMove, onExport, onRemove, onMenuChange)
+        if (!entry.local) MediaActions(entry, onMark, onEditTags, onMove, onExport, onRemove, onMenuChange)
     }
 }
 
 @Composable
-private fun VideoTool(glyph: Glyph, label: String, enabled: Boolean = true, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    IconButton(onClick = onClick, enabled = enabled, modifier = modifier.height(44.dp)) {
-        Mark(glyph, if (enabled) PlayerText else PlayerSubtle.copy(alpha = .35f), 21.dp, label)
-    }
-}
-
-@Composable
-private fun VideoCircle(glyph: Glyph, label: String, enabled: Boolean = true, size: Dp = 52.dp, prominent: Boolean = false, onClick: () -> Unit) {
-    Surface(shape = CircleShape, color = if (prominent) PlayerAccent else PlayerPanel) {
-        IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(size)) {
-            val tint = if (prominent) Color(0xFF162548) else PlayerText
-            if (glyph == Glyph.Rewind || glyph == Glyph.Forward) {
-                Box(contentAlignment = Alignment.Center) {
-                    Mark(glyph, if (enabled) tint else tint.copy(alpha = .35f), 27.dp, label)
-                    Text("10", color = tint.copy(alpha = if (enabled) 1f else .35f),
-                        style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 5.dp))
-                }
-            } else {
-                Mark(glyph, if (enabled) tint else tint.copy(alpha = .35f), 29.dp, label)
-            }
-        }
+private fun VideoTool(
+    glyph: Glyph,
+    label: String,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    size: Dp = 48.dp,
+    onClick: () -> Unit,
+) {
+    IconButton(onClick = onClick, enabled = enabled, modifier = modifier.size(size)) {
+        Mark(glyph, if (enabled) PlayerText else PlayerSubtle.copy(alpha = .35f), 22.dp, label)
     }
 }
 
 private fun speedLabel(speed: Float) = "${speed.toString().removeSuffix(".0")}×"
 
+/** Hides the system bars in full screen. Bar icon colours belong to the viewer, which owns the dark backdrop. */
 @Composable
 internal fun PreviewSystemBars(fullScreen: Boolean = false) {
     val activity = LocalActivity.current
     DisposableEffect(activity, fullScreen) {
         val controller = activity?.window?.let { WindowCompat.getInsetsController(it, it.decorView) }
-        val lightStatus = controller?.isAppearanceLightStatusBars
-        val lightNavigation = controller?.isAppearanceLightNavigationBars
-        val behavior = controller?.systemBarsBehavior
-        controller?.isAppearanceLightStatusBars = false
-        controller?.isAppearanceLightNavigationBars = false
-        if (fullScreen && controller != null) {
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
-        }
+        if (!fullScreen || controller == null) return@DisposableEffect onDispose { }
+        val behavior = controller.systemBarsBehavior
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
-            if (controller != null) {
-                if (fullScreen) controller.show(WindowInsetsCompat.Type.systemBars())
-                if (behavior != null) controller.systemBarsBehavior = behavior
-                if (lightStatus != null) controller.isAppearanceLightStatusBars = lightStatus
-                if (lightNavigation != null) controller.isAppearanceLightNavigationBars = lightNavigation
-            }
+            controller.show(WindowInsetsCompat.Type.systemBars())
+            controller.systemBarsBehavior = behavior
         }
     }
 }

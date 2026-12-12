@@ -102,7 +102,7 @@ internal object VaultBackup {
                     val name = input.readString()
                     val mime = input.readString()
                     val bytes = input.readLong()
-                    if (bytes <= 0 || !(mime.startsWith("image/") || mime.startsWith("video/"))) {
+                    if (bytes <= 0 || !supportedMime(mime)) {
                         throw IOException("Invalid media record")
                     }
                     val annotations = if (legacy) MediaAnnotations() else input.readAnnotations(mime.startsWith("video/"))

@@ -35,7 +35,7 @@ internal object SourceDocuments {
     fun picker(multiple: Boolean) = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
         addCategory(Intent.CATEGORY_OPENABLE)
         type = "*/*"
-        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*", "audio/*"))
         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
         putExtra(Intent.EXTRA_LOCAL_ONLY, true)
         addFlags(READ_WRITE or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)

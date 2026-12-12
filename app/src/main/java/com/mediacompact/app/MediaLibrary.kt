@@ -33,8 +33,16 @@ import java.util.Locale
 import java.util.UUID
 import java.security.MessageDigest
 
-internal enum class MediaFilter(val label: String, val mime: String?) {
-    All("全部", null), Images("图片", "image/%"), Videos("视频", "video/%")
+internal enum class MediaFilter(val label: String, val mime: String?, val favorites: Boolean = false) {
+    All("全部", null), Images("图片", "image/%"), Videos("视频", "video/%"), Audio("音频", "audio/%"),
+    Favorites("收藏", null, favorites = true),
+}
+
+internal enum class MediaSort(val label: String, val order: String) {
+    Newest("最新导入", "imported DESC, id DESC"),
+    Oldest("最早导入", "imported ASC, id ASC"),
+    Name("名称", "name COLLATE NOCASE ASC, id ASC"),
+    Largest("文件大小", "bytes DESC, id DESC"),
 }
 
 internal data class MediaEntry(
@@ -46,9 +54,26 @@ internal data class MediaEntry(
     val thumbnail: Boolean,
     val marked: Boolean = false,
     val tags: List<MediaTag> = emptyList(),
+    val imported: Long = 0,
+    val title: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    /** Content URI of a file opened straight from the device; null for everything in the vault. */
+    val source: String? = null,
 ) {
     val video get() = mime.startsWith("video/")
+    val audio get() = mime.startsWith("audio/")
+    val local get() = source != null
+
+    /** Track title from the file's tags, or the file name without its extension. */
+    val displayTitle: String
+        get() = title?.takeIf { it.isNotBlank() } ?: name.substringBeforeLast('.').ifBlank { name }
 }
+
+/** Facts read from the encrypted original on demand for the details sheet. */
+internal data class MediaDetails(val width: Int? = null, val height: Int? = null, val bitrate: Int? = null)
+
+private const val COLUMNS = "id, name, mime, bytes, duration, thumbnail, marked, imported, title, artist, album"
 
 internal data class MediaPage(val entries: List<MediaEntry>, val total: Int, val bytes: Long)
 
@@ -69,12 +94,24 @@ internal data class LibraryStorage(
     val totalBytes get() = mediaBytes + thumbnailBytes + indexBytes
 }
 
+internal fun supportedMime(mime: String) =
+    mime.startsWith("image/") || mime.startsWith("video/") || mime.startsWith("audio/")
+
 internal class MediaLibrary(private val context: Context) {
+    companion object {
+        @Volatile private var shared: MediaLibrary? = null
+
+        /** One library per process, shared by the UI and the background playback service. */
+        fun shared(context: Context): MediaLibrary =
+            shared ?: synchronized(this) { shared ?: MediaLibrary(context.applicationContext).also { shared = it } }
+    }
+
     private val resolver = context.contentResolver
     private val root = File(context.noBackupFilesDir, "library")
     private val originals = File(root, "media").apply { mkdirs() }
     private val thumbnails = File(root, "thumbnails").apply { mkdirs() }
     private val database = Catalog(context, File(root, "catalog.db"))
+    private val local = LocalFiles(context)
     private val crypto = VaultCrypto(root)
     private val memoryThumbnails = object : LruCache<String, Bitmap>(20 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
@@ -98,6 +135,7 @@ internal class MediaLibrary(private val context: Context) {
         count: Boolean,
         tag: String? = null,
         markedOnly: Boolean = false,
+        sort: MediaSort = MediaSort.Newest,
     ): MediaPage {
         val db = database.readableDatabase
         val conditions = mutableListOf("state = 'ready'")
@@ -106,7 +144,7 @@ internal class MediaLibrary(private val context: Context) {
             conditions += "mime LIKE ?"
             args += it
         }
-        if (markedOnly) conditions += "marked = 1"
+        if (markedOnly || filter.favorites) conditions += "marked = 1"
         if (tag != null) {
             conditions += "EXISTS (SELECT 1 FROM media_tags WHERE media_id = media.id AND tag_key = ?)"
             args += tag
@@ -129,8 +167,7 @@ internal class MediaLibrary(private val context: Context) {
             }
         } else 0 to 0L
         val rows = db.rawQuery(
-            "SELECT id, name, mime, bytes, duration, thumbnail, marked FROM media WHERE $where " +
-                "ORDER BY imported DESC, id DESC LIMIT ? OFFSET ?",
+            "SELECT $COLUMNS FROM media WHERE $where ORDER BY ${sort.order} LIMIT ? OFFSET ?",
             (args + listOf(limit.toString(), offset.toString())).toTypedArray(),
         ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.entry()) } }
         return MediaPage(withTags(db, rows), summary.first, summary.second)
@@ -167,10 +204,8 @@ internal class MediaLibrary(private val context: Context) {
         val db = database.writableDatabase
         db.beginTransaction()
         try {
-            val entry = db.rawQuery(
-                "SELECT id, name, mime, bytes, duration, thumbnail, marked FROM media WHERE id = ? AND state = 'ready'",
-                arrayOf(id),
-            ).use { if (it.moveToFirst()) it.entry() else throw IOException("Media no longer exists") }
+            val entry = db.rawQuery("SELECT $COLUMNS FROM media WHERE id = ? AND state = 'ready'", arrayOf(id))
+                .use { if (it.moveToFirst()) it.entry() else throw IOException("Media no longer exists") }
             writeLabels(db, id, marked, tags)
             val updated = withTags(db, listOf(entry.copy(marked = marked ?: entry.marked))).single()
             db.setTransactionSuccessful()
@@ -194,6 +229,88 @@ internal class MediaLibrary(private val context: Context) {
                 })
             }
         }
+    }
+
+    fun mediaEntry(id: String): MediaEntry? {
+        val db = database.readableDatabase
+        val entry = db.rawQuery("SELECT $COLUMNS FROM media WHERE id = ? AND state = 'ready'", arrayOf(id))
+            .use { if (it.moveToFirst()) it.entry() else null } ?: return null
+        return withTags(db, listOf(entry)).single()
+    }
+
+    /** Marks or unmarks several items in one transaction. */
+    fun setMarked(ids: Collection<String>, marked: Boolean) {
+        val db = database.writableDatabase
+        db.beginTransaction()
+        try {
+            ids.forEach { writeLabels(db, it, marked, null) }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** The current copies of [ids] that are still in the library, in no particular order. */
+    fun entries(ids: Collection<String>): List<MediaEntry> {
+        val db = database.readableDatabase
+        val rows = ids.distinct().chunked(500).flatMap { group ->
+            val placeholders = group.joinToString(", ") { "?" }
+            db.rawQuery("SELECT $COLUMNS FROM media WHERE state = 'ready' AND id IN ($placeholders)", group.toTypedArray())
+                .use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.entry()) } }
+        }
+        return withTags(db, rows)
+    }
+
+    /**
+     * Adds [add] to and drops the [remove] tag keys from every one of [ids] in one transaction, then returns the
+     * updated entries. Items deleted meanwhile are skipped.
+     */
+    fun editTags(ids: Collection<String>, add: List<MediaTag>, remove: Collection<String>): List<MediaEntry> {
+        val db = database.writableDatabase
+        db.beginTransaction()
+        try {
+            val present = entries(ids).map { it.id }
+            present.forEach { id ->
+                remove.forEach { key -> db.delete("media_tags", "media_id = ? AND tag_key = ?", arrayOf(id, key)) }
+                add.distinctBy { it.key }.forEach { tag ->
+                    db.insertWithOnConflict("media_tags", null, ContentValues().apply {
+                        put("media_id", id)
+                        put("tag_key", tag.key)
+                        put("label", tag.name)
+                    }, SQLiteDatabase.CONFLICT_IGNORE)
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return entries(ids)
+    }
+
+    /** Renames a tag everywhere; renaming onto an existing tag merges the two. */
+    fun renameTag(key: String, name: String): MediaTag {
+        val tag = mediaTag(name) ?: throw IOException("Invalid tag name")
+        val db = database.writableDatabase
+        db.beginTransaction()
+        try {
+            if (tag.key != key) {
+                db.execSQL(
+                    "INSERT OR IGNORE INTO media_tags (media_id, tag_key, label) SELECT media_id, ?, ? FROM media_tags WHERE tag_key = ?",
+                    arrayOf(tag.key, tag.name, key),
+                )
+                db.delete("media_tags", "tag_key = ?", arrayOf(key))
+            }
+            db.update("media_tags", ContentValues().apply { put("label", tag.name) }, "tag_key = ?", arrayOf(tag.key))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return tag
+    }
+
+    /** Takes a tag off every item; the items themselves stay. */
+    fun deleteTag(key: String) {
+        database.writableDatabase.delete("media_tags", "tag_key = ?", arrayOf(key))
     }
 
     fun videoMarkers(id: String): List<TimeMarker> = database.readableDatabase.rawQuery(
@@ -234,11 +351,9 @@ internal class MediaLibrary(private val context: Context) {
             if (it.moveToFirst()) it.getString(0) else null
         }?.takeIf { it.isNotBlank() } ?: "未命名媒体"
         val reportedMime = resolver.getType(uri)
-        val mime = reportedMime?.takeIf { it.startsWith("image/") || it.startsWith("video/") }
+        val mime = reportedMime?.takeIf(::supportedMime)
             ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase(Locale.ROOT))
-        if (mime == null || !(mime.startsWith("image/") || mime.startsWith("video/"))) {
-            throw IOException("Unsupported media type")
-        }
+        if (mime == null || !supportedMime(mime)) throw IOException("Unsupported media type")
         val source = resolver.openInputStream(uri) ?: throw IOException("Media could not be opened")
         val id = source.use { stage(name, mime, it, uri) }
         try {
@@ -280,12 +395,15 @@ internal class MediaLibrary(private val context: Context) {
             job.ensureActive()
             publish(originalPart(id), original(id))
             val entry = MediaEntry(id, name, mime, size, 0, false)
-            val preview = createThumbnail(entry)
+            val preview = createPreview(entry)
             job.ensureActive()
             db.update("media", ContentValues().apply {
                 put("bytes", size)
-                put("duration", preview?.duration ?: 0)
-                put("thumbnail", if (preview != null) 1 else 0)
+                put("duration", preview.duration)
+                put("thumbnail", if (preview.thumbnail) 1 else 0)
+                put("title", preview.title)
+                put("artist", preview.artist)
+                put("album", preview.album)
                 put("source_uri", sourceUri?.toString())
                 put("source_pending", if (sourceUri == null) 0 else 1)
             }, "id = ?", arrayOf(id))
@@ -393,13 +511,14 @@ internal class MediaLibrary(private val context: Context) {
     fun sources(offset: Int, limit: Int): List<SourceEntry> {
         val writable = resolver.persistedUriPermissions.filter { it.isReadPermission && it.isWritePermission }.map { it.uri }.toSet()
         return database.readableDatabase.rawQuery(
-            "SELECT id, name, mime, bytes, duration, thumbnail, source_uri FROM media " +
+            "SELECT $COLUMNS, source_uri FROM media " +
                 "WHERE state = 'ready' AND source_pending = 1 ORDER BY imported DESC, id DESC LIMIT ? OFFSET ?",
             arrayOf(limit.toString(), offset.toString()),
         ).use { cursor ->
+            val sourceColumn = cursor.getColumnIndexOrThrow("source_uri")
             buildList {
                 while (cursor.moveToNext()) {
-                    val uri = cursor.getString(6)?.let(Uri::parse)
+                    val uri = cursor.getString(sourceColumn)?.let(Uri::parse)
                     add(SourceEntry(cursor.entry(), uri, uri in writable))
                 }
             }
@@ -408,12 +527,11 @@ internal class MediaLibrary(private val context: Context) {
 
     private fun source(id: String): SourceEntry? {
         return database.readableDatabase.rawQuery(
-            "SELECT id, name, mime, bytes, duration, thumbnail, source_uri FROM media " +
-                "WHERE id = ? AND state = 'ready' AND source_pending = 1",
+            "SELECT $COLUMNS, source_uri FROM media WHERE id = ? AND state = 'ready' AND source_pending = 1",
             arrayOf(id),
         ).use { cursor ->
             if (!cursor.moveToFirst()) return@use null
-            val uri = cursor.getString(6)?.let(Uri::parse)
+            val uri = cursor.getString(cursor.getColumnIndexOrThrow("source_uri"))?.let(Uri::parse)
             SourceEntry(cursor.entry(), uri, uri != null && SourceDocuments.hasWriteGrant(resolver, uri))
         }
     }
@@ -513,7 +631,7 @@ internal class MediaLibrary(private val context: Context) {
             val comparison = if (newer) ">" else "<"
             val order = if (newer) "ASC" else "DESC"
             return db.rawQuery(
-                "SELECT id, name, mime, bytes, duration, thumbnail, marked FROM media WHERE state = 'ready' AND mime LIKE 'video/%' " +
+                "SELECT $COLUMNS FROM media WHERE state = 'ready' AND mime LIKE 'video/%' " +
                     "AND (imported $comparison ? OR (imported = ? AND id $comparison ?)) " +
                     "ORDER BY imported $order, id $order LIMIT 1",
                 arrayOf(record.first.toString(), record.first.toString(), entry.id),
@@ -525,8 +643,12 @@ internal class MediaLibrary(private val context: Context) {
     fun saveVideoPosition(id: String, positionMs: Long) {
         database.writableDatabase.update("media", ContentValues().apply {
             put("played_ms", positionMs.coerceAtLeast(0))
-        }, "id = ? AND state = 'ready' AND mime LIKE 'video/%'", arrayOf(id))
+        }, "id = ? AND state = 'ready' AND (mime LIKE 'video/%' OR mime LIKE 'audio/%')", arrayOf(id))
     }
+
+    fun playedPosition(id: String): Long = database.readableDatabase.rawQuery(
+        "SELECT played_ms FROM media WHERE id = ? AND state = 'ready'", arrayOf(id),
+    ).use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
     suspend fun export(entry: MediaEntry, uri: Uri) {
         val job = currentCoroutineContext()
@@ -565,9 +687,12 @@ internal class MediaLibrary(private val context: Context) {
 
     fun channel(entry: MediaEntry) = crypto.channel(original(entry.id), entry.id)
 
+    fun cachedThumbnail(id: String): Bitmap? = memoryThumbnails.get(id)
+
     fun thumbnail(entry: MediaEntry): Bitmap? {
         if (!entry.thumbnail) return null
         memoryThumbnails.get(entry.id)?.let { return it }
+        if (entry.local) return local.thumbnail(entry)?.also { memoryThumbnails.put(entry.id, it) }
         val image = crypto.input(thumbnailFile(entry.id), entry.id, thumbnail = true).use {
             BitmapFactory.decodeStream(it)
         }
@@ -575,64 +700,81 @@ internal class MediaLibrary(private val context: Context) {
         return image
     }
 
-    fun image(entry: MediaEntry, maxSize: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        crypto.input(original(entry.id), entry.id).use { BitmapFactory.decodeStream(it, null, bounds) }
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxSize) sample *= 2
-        val bitmap = crypto.input(original(entry.id), entry.id).use {
-            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
-        } ?: return null
-        val orientation = try {
-            crypto.input(original(entry.id), entry.id).use {
-                ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-            }
-        } catch (_: IOException) {
-            ExifInterface.ORIENTATION_NORMAL
-        }
-        val matrix = Matrix().apply {
-            when (orientation) {
-                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
-                ExifInterface.ORIENTATION_ROTATE_180 -> setRotate(180f)
-                ExifInterface.ORIENTATION_FLIP_VERTICAL -> setScale(1f, -1f)
-                ExifInterface.ORIENTATION_TRANSPOSE -> { setRotate(90f); postScale(-1f, 1f) }
-                ExifInterface.ORIENTATION_ROTATE_90 -> setRotate(90f)
-                ExifInterface.ORIENTATION_TRANSVERSE -> { setRotate(-90f); postScale(-1f, 1f) }
-                ExifInterface.ORIENTATION_ROTATE_270 -> setRotate(-90f)
-            }
-        }
-        if (matrix.isIdentity) return bitmap
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also {
-            if (it !== bitmap) bitmap.recycle()
-        }
-    }
+    fun image(entry: MediaEntry, maxSize: Int): Bitmap? =
+        if (entry.local) local.image(entry, maxSize) else decodeOriented({ crypto.input(original(entry.id), entry.id) }, maxSize)
 
-    private fun createThumbnail(entry: MediaEntry): VideoFrame? {
-        val temp = thumbnailPart(entry.id)
-        val output = thumbnailFile(entry.id)
-        return try {
-            val frame = if (entry.video) videoFrame(entry) else image(entry, 480)?.let { VideoFrame(it, 0) }
-            frame?.also {
-                try {
-                    crypto.write(temp, entry.id, thumbnail = true) { stream ->
-                        val format = if (it.image.hasAlpha()) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-                        if (!it.image.compress(format, 85, stream)) throw IOException("Thumbnail encoding failed")
-                    }
-                    publish(temp, output)
-                } finally {
-                    it.image.recycle()
-                }
+    /** Duration, tags and a stored thumbnail for a freshly staged original; never throws. */
+    private fun createPreview(entry: MediaEntry): Preview {
+        val capture = try {
+            when {
+                entry.video -> videoFrame(entry)
+                entry.audio -> audioCapture(entry)
+                else -> image(entry, 480)?.let { Capture(it, 0) }
             }
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            temp.delete()
             null
+        }
+        val stored = capture?.image?.let { storeThumbnail(entry.id, it) } ?: false
+        return Preview(capture?.duration ?: 0, stored, capture?.title, capture?.artist, capture?.album)
+    }
+
+    private fun storeThumbnail(id: String, image: Bitmap): Boolean {
+        val temp = thumbnailPart(id)
+        return try {
+            crypto.write(temp, id, thumbnail = true) { stream ->
+                val format = if (image.hasAlpha()) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+                if (!image.compress(format, 85, stream)) throw IOException("Thumbnail encoding failed")
+            }
+            publish(temp, thumbnailFile(id))
+            true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            temp.delete()
+            false
+        } finally {
+            image.recycle()
         }
     }
 
-    private fun videoFrame(entry: MediaEntry): VideoFrame? {
+    private fun audioCapture(entry: MediaEntry): Capture = withRetriever(entry) { retriever ->
+        fun text(key: Int) = retriever.extractMetadata(key)?.trim()?.takeIf { it.isNotEmpty() }
+        Capture(
+            image = retriever.embeddedPicture?.let { decodeScaled(it, 480) },
+            duration = text(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0,
+            title = text(MediaMetadataRetriever.METADATA_KEY_TITLE),
+            artist = text(MediaMetadataRetriever.METADATA_KEY_ARTIST) ?: text(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST),
+            album = text(MediaMetadataRetriever.METADATA_KEY_ALBUM),
+        )
+    }
+
+    /** Embedded cover art at a size fit for the full-screen player; null when the file has none. */
+    fun albumArt(entry: MediaEntry, maxSize: Int): Bitmap? = if (entry.local) {
+        local.albumArt(entry, maxSize)
+    } else {
+        withRetriever(entry) { retriever -> retriever.embeddedPicture?.let { decodeScaled(it, maxSize) } }
+    }
+
+    fun details(entry: MediaEntry): MediaDetails = when {
+        entry.local -> local.details(entry)
+        entry.video || entry.audio -> withRetriever(entry, ::retrieverDetails)
+        else -> imageDetails { crypto.input(original(entry.id), entry.id) }
+    }
+
+    private fun <T> withRetriever(entry: MediaEntry, read: (MediaMetadataRetriever) -> T): T {
+        val retriever = MediaMetadataRetriever()
+        val source = VideoSource(channel(entry), entry.bytes)
+        try {
+            retriever.setDataSource(source)
+            return read(retriever)
+        } finally {
+            try { retriever.release() } finally { source.close() }
+        }
+    }
+
+    private fun videoFrame(entry: MediaEntry): Capture? {
         val retriever = MediaMetadataRetriever()
         val source = VideoSource(channel(entry), entry.bytes)
         try {
@@ -649,7 +791,7 @@ internal class MediaLibrary(private val context: Context) {
                     }
                 }
             }
-            return frame?.let { VideoFrame(it, duration) }
+            return frame?.let { Capture(it, duration) }
         } finally {
             try { retriever.release() } finally { source.close() }
         }
@@ -672,12 +814,33 @@ internal class MediaLibrary(private val context: Context) {
     private fun thumbnailPart(id: String) = File(thumbnails, "$id.part")
 
     private fun Cursor.entry(): MediaEntry {
-        val marked = getColumnIndex("marked")
-        return MediaEntry(getString(0), getString(1), getString(2), getLong(3), getLong(4), getInt(5) != 0,
-            marked = marked >= 0 && getInt(marked) != 0)
+        fun column(name: String) = getColumnIndex(name).takeIf { it >= 0 && !isNull(it) }
+        return MediaEntry(
+            id = getString(0), name = getString(1), mime = getString(2), bytes = getLong(3), duration = getLong(4),
+            thumbnail = getInt(5) != 0,
+            marked = column("marked")?.let { getInt(it) != 0 } ?: false,
+            imported = column("imported")?.let { getLong(it) } ?: 0,
+            title = column("title")?.let { getString(it) },
+            artist = column("artist")?.let { getString(it) },
+            album = column("album")?.let { getString(it) },
+        )
     }
 
-    private data class VideoFrame(val image: Bitmap, val duration: Long)
+    private data class Capture(
+        val image: Bitmap?,
+        val duration: Long,
+        val title: String? = null,
+        val artist: String? = null,
+        val album: String? = null,
+    )
+
+    private data class Preview(
+        val duration: Long,
+        val thumbnail: Boolean,
+        val title: String?,
+        val artist: String?,
+        val album: String?,
+    )
 
     private class VideoSource(private val input: SeekableByteChannel, private val length: Long) : MediaDataSource() {
         @Synchronized
@@ -694,7 +857,7 @@ internal class MediaLibrary(private val context: Context) {
         override fun close() = input.close()
     }
 
-    private class Catalog(context: Context, file: File) : SQLiteOpenHelper(context, file.absolutePath, null, 4) {
+    private class Catalog(context: Context, file: File) : SQLiteOpenHelper(context, file.absolutePath, null, 5) {
         init { setWriteAheadLoggingEnabled(true) }
 
         override fun onConfigure(db: SQLiteDatabase) {
@@ -708,7 +871,7 @@ internal class MediaLibrary(private val context: Context) {
                     imported INTEGER NOT NULL, state TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0,
                     duration INTEGER NOT NULL DEFAULT 0, thumbnail INTEGER NOT NULL DEFAULT 0,
                     source_uri TEXT, source_pending INTEGER NOT NULL DEFAULT 1, played_ms INTEGER NOT NULL DEFAULT 0,
-                    marked INTEGER NOT NULL DEFAULT 0
+                    marked INTEGER NOT NULL DEFAULT 0, title TEXT, artist TEXT, album TEXT
                 )""".trimIndent(),
             )
             db.execSQL("CREATE INDEX media_recent ON media(state, imported DESC, id DESC)")
@@ -724,6 +887,11 @@ internal class MediaLibrary(private val context: Context) {
             if (oldVersion < 4) {
                 db.execSQL("ALTER TABLE media ADD COLUMN marked INTEGER NOT NULL DEFAULT 0")
                 createAnnotationTables(db)
+            }
+            if (oldVersion < 5) {
+                db.execSQL("ALTER TABLE media ADD COLUMN title TEXT")
+                db.execSQL("ALTER TABLE media ADD COLUMN artist TEXT")
+                db.execSQL("ALTER TABLE media ADD COLUMN album TEXT")
             }
         }
 
@@ -746,4 +914,85 @@ internal class MediaLibrary(private val context: Context) {
             db.execSQL("CREATE INDEX video_marker_order ON video_markers(media_id, time_ms, id)")
         }
     }
+}
+
+/** Scales embedded cover art down to [maxSize] on its longer side. */
+internal fun decodeScaled(bytes: ByteArray, maxSize: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSize) sample *= 2
+    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+        ?: return null
+    val scale = minOf(1f, maxSize / maxOf(decoded.width, decoded.height).toFloat())
+    if (scale >= 1f) return decoded
+    return Bitmap.createScaledBitmap(
+        decoded, (decoded.width * scale).toInt().coerceAtLeast(1), (decoded.height * scale).toInt().coerceAtLeast(1), true,
+    ).also { if (it !== decoded) decoded.recycle() }
+}
+
+/**
+ * Decodes a picture no larger than about [maxSize] and turns it upright from its EXIF orientation. [open] is called
+ * once per pass (bounds, pixels, orientation), each time returning a fresh stream.
+ */
+internal fun decodeOriented(open: () -> InputStream, maxSize: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    open().use { BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxSize) sample *= 2
+    val bitmap = open().use {
+        BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+    } ?: return null
+    val orientation = try {
+        open().use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }
+    } catch (_: IOException) {
+        ExifInterface.ORIENTATION_NORMAL
+    }
+    val matrix = Matrix().apply {
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { setRotate(90f); postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_ROTATE_90 -> setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> { setRotate(-90f); postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_ROTATE_270 -> setRotate(-90f)
+        }
+    }
+    if (matrix.isIdentity) return bitmap
+    return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also {
+        if (it !== bitmap) bitmap.recycle()
+    }
+}
+
+/** Pixel size of a picture as it is shown, that is after its EXIF rotation. */
+internal fun imageDetails(open: () -> InputStream): MediaDetails {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    open().use { BitmapFactory.decodeStream(it, null, bounds) }
+    val orientation = runCatching {
+        open().use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL) }
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    val turned = orientation in setOf(
+        ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_ROTATE_270,
+        ExifInterface.ORIENTATION_TRANSPOSE, ExifInterface.ORIENTATION_TRANSVERSE,
+    )
+    val width = bounds.outWidth.takeIf { it > 0 }
+    val height = bounds.outHeight.takeIf { it > 0 }
+    return MediaDetails(width = if (turned) height else width, height = if (turned) width else height)
+}
+
+/** Display size and bit rate of a video or audio file, as shown upright. */
+internal fun retrieverDetails(retriever: MediaMetadataRetriever): MediaDetails {
+    fun number(key: Int) = retriever.extractMetadata(key)?.trim()?.toIntOrNull()
+    val rotation = number(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION) ?: 0
+    val width = number(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+    val height = number(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+    val turned = rotation == 90 || rotation == 270
+    return MediaDetails(
+        width = if (turned) height else width,
+        height = if (turned) width else height,
+        bitrate = number(MediaMetadataRetriever.METADATA_KEY_BITRATE),
+    )
 }

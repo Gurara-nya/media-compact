@@ -21,3 +21,12 @@ internal fun mediaTag(value: String): MediaTag? {
     if (name.isEmpty() || name.any { it.isISOControl() } || name.length > 64) return null
     return MediaTag(tagKey(name), name)
 }
+
+/** Section keys of the grouped library: favourites first, then one per tag, then everything without a tag. */
+internal const val FavoritesSection = "fav"
+internal const val UntaggedSection = "untagged"
+
+internal fun sectionKey(tag: MediaTag) = "tag:${tag.key}"
+
+/** Grid and shared-element key of one tile; an item shown in several sections gets one per section. */
+internal fun tileKey(section: String?, id: String) = if (section == null) id else "$section/$id"

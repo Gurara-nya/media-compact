@@ -1,44 +1,83 @@
 package com.mediacompact.app
 
+import android.graphics.Bitmap
 import android.text.format.Formatter
-import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,45 +95,125 @@ internal fun SettingsScreen(
     onCheckUpdates: () -> Unit,
     onOpenLink: (String) -> Unit,
     onRefresh: () -> Unit,
+    onLockNow: () -> Unit,
+    onAutoLockChange: (Boolean) -> Unit,
+    onChangePin: () -> Unit,
+    pipSupported: Boolean,
+    onBackgroundVideoChange: (Boolean) -> Unit,
+    onAutoPipChange: (Boolean) -> Unit,
+    onUnrestricted: () -> Unit,
+    onMuteWithoutHeadphonesChange: (Boolean) -> Unit,
 ) {
-    BackHandler(onBack = onBack)
     val colors = MaterialTheme.colorScheme
-    SettingsPage {
-        item { SettingsHeader("设置", onBack) }
-        item { StorageCard(state.storage, state.loading, state.failed, onRefresh) }
-        item {
-            Surface(onClick = onCleanup, shape = RoundedCornerShape(24.dp), color = colors.surface) {
-                Row(Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Mark(Glyph.Trash, colors.primary, 21.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("原件管理", style = MaterialTheme.typography.titleMedium)
-                        Text("查看和移出已导入媒体的原件", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-                    }
-                    state.storage?.let {
-                        Text("${it.pendingSources} 项", color = colors.primary, style = MaterialTheme.typography.labelLarge)
-                    }
-                }
+    SettingsScaffold(title = "设置", subtitle = null, onBack = onBack, list = rememberLazyListState()) {
+        item(key = "storage") { StorageCard(state.storage, state.loading, state.failed, onRefresh) }
+        item(key = "library-title") { SectionTitle("媒体库") }
+        item(key = "library") {
+            SettingsGroup {
+                SettingsRow(
+                    Glyph.Folder, "原件管理", "查看和移出已导入媒体的原件", onCleanup,
+                    trailing = {
+                        state.storage?.pendingSources?.takeIf { it > 0 }?.let { CountBadge("$it 项") }
+                        Spacer(Modifier.width(4.dp))
+                        Mark(Glyph.ChevronRight, colors.onSurfaceVariant, 20.dp)
+                    },
+                )
             }
         }
-        item {
-            Surface(color = colors.surface, shape = RoundedCornerShape(24.dp)) {
-                Column(Modifier.fillMaxWidth().padding(18.dp)) {
-                    Text("备份与恢复", style = MaterialTheme.typography.titleMedium)
-                    Text(busy ?: "用密码保护备份包，可在另一部手机上恢复。", Modifier.padding(top = 4.dp),
-                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-                    Text(lastBackupLabel(state.lastBackupAt), Modifier.padding(top = 6.dp),
-                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
-                    Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = onCreateBackup, enabled = busy == null && (state.storage?.mediaBytes ?: 0) > 0) {
-                            Text("备份媒体库")
-                        }
-                        TextButton(onClick = onRestoreBackup, enabled = busy == null) { Text("恢复备份") }
+        item(key = "playback-title") { SectionTitle("播放") }
+        item(key = "playback") {
+            Column {
+                SettingsGroup {
+                    SettingsRow(
+                        Glyph.Sound, "后台播放", "离开应用或锁屏后，视频继续播放声音",
+                        onClick = { onBackgroundVideoChange(!state.backgroundVideo) },
+                        trailing = { Switch(checked = state.backgroundVideo, onCheckedChange = onBackgroundVideoChange) },
+                    )
+                    SettingsRow(
+                        Glyph.Muted, "未连接耳机时视频静音", "没有耳机就不从扬声器外放，并在画面上提醒",
+                        onClick = { onMuteWithoutHeadphonesChange(!state.muteWithoutHeadphones) },
+                        trailing = { Switch(checked = state.muteWithoutHeadphones, onCheckedChange = onMuteWithoutHeadphonesChange) },
+                    )
+                    if (pipSupported) {
+                        SettingsRow(
+                            Glyph.Pip, "自动小窗", "播放视频时回到桌面，画面缩成悬浮小窗",
+                            onClick = { onAutoPipChange(!state.autoPip) },
+                            trailing = { Switch(checked = state.autoPip, onCheckedChange = onAutoPipChange) },
+                        )
                     }
+                    SettingsRow(
+                        Glyph.Battery, "不限制后台运行",
+                        if (state.unrestricted) "已允许，系统不会在后台停止播放" else "部分手机会在后台停止播放，点按去允许",
+                        onUnrestricted,
+                        trailing = {
+                            if (state.unrestricted) Mark(Glyph.Check, colors.primary, 20.dp) else Mark(Glyph.ChevronRight, colors.onSurfaceVariant, 20.dp)
+                        },
+                    )
                 }
+                Text(
+                    "播放视频时也可以点按播放栏里的小窗按钮。部分系统还需要在应用设置里允许「后台运行」或「自启动」。",
+                    Modifier.padding(start = 8.dp, top = 8.dp),
+                    color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
         }
-        item { UpdatesCard(state.update, onCheckUpdates, onOpenLink) }
+        item(key = "privacy-title") { SectionTitle("隐私锁") }
+        item(key = "privacy") {
+            Column {
+                SettingsGroup {
+                    SettingsRow(Glyph.Lock, "立即锁定", "锁定后只显示空白首页，仍可打开本机文件播放", onLockNow)
+                    SettingsRow(
+                        Glyph.Shield, "离开应用时自动锁定", "切到其他应用或锁屏后锁定，后台音乐继续播放",
+                        onClick = { onAutoLockChange(!state.autoLock) },
+                        trailing = { Switch(checked = state.autoLock, onCheckedChange = onAutoLockChange) },
+                    )
+                    SettingsRow(
+                        Glyph.Edit, "修改解锁密码",
+                        if (state.defaultPin) "正在使用默认密码 ${PrivacyLock.DEFAULT_PIN}" else "${state.pinLength} 位数字密码",
+                        onChangePin,
+                    )
+                }
+                Text(
+                    "解锁方法：在空白首页长按「媒体库」标题约 1 秒，再输入密码。锁定会停止媒体库里的播放，本机文件不受影响。",
+                    Modifier.padding(start = 8.dp, top = 8.dp),
+                    color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+        item(key = "backup-title") { SectionTitle("备份与恢复") }
+        item(key = "backup") {
+            Column {
+                BusyBanner(busy)
+                SettingsGroup {
+                    SettingsRow(
+                        Glyph.Shield, "备份媒体库", lastBackupLabel(state.lastBackupAt), onCreateBackup,
+                        enabled = busy == null && (state.storage?.mediaBytes ?: 0) > 0,
+                    )
+                    SettingsRow(
+                        Glyph.Restore, "恢复备份", "把备份里的媒体追加到当前库", onRestoreBackup,
+                        enabled = busy == null,
+                    )
+                }
+                Text(
+                    "用密码保护备份包，可在另一部手机上恢复。",
+                    Modifier.padding(start = 8.dp, top = 8.dp),
+                    color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+        item(key = "about-title") { SectionTitle("关于") }
+        item(key = "about") {
+            SettingsGroup {
+                UpdateRow(state.update, onCheckUpdates, onOpenLink)
+                SettingsRow(
+                    Glyph.External, "GitHub", "查看源代码和全部发行版",
+                    { onOpenLink("${ReleaseUpdates.PROJECT}/releases") },
+                )
+            }
+        }
     }
 }
 
@@ -104,68 +223,195 @@ internal fun lastBackupLabel(at: Long): String {
     return "上次备份 $formatted"
 }
 
+/** Shared frame for the settings pages: collapsing title, edge-to-edge list, centred on wide screens. */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsScaffold(
+    title: String,
+    subtitle: String?,
+    onBack: () -> Unit,
+    list: LazyListState,
+    content: LazyListScope.() -> Unit,
+) {
+    val header = rememberTopAppBarState()
+    val behavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(header)
+    val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0 } }
+    val bottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
+    Column(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+            .windowInsetsPadding(
+                WindowInsets.navigationBarsIgnoringVisibility.union(WindowInsets.displayCutout).only(WindowInsetsSides.Horizontal),
+            )
+            .nestedScroll(behavior.nestedScrollConnection),
+    ) {
+        CollapsingHeader(
+            state = header,
+            title = title,
+            subtitle = subtitle,
+            elevated = scrolled,
+            hasNavigation = true,
+            pinned = {
+                Row(Modifier.fillMaxSize().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconAction(Glyph.Back, "返回", onBack)
+                }
+            },
+        )
+        LazyColumn(
+            modifier = Modifier.weight(1f).widthIn(max = 760.dp).fillMaxWidth().align(Alignment.CenterHorizontally),
+            state = list,
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottom + 28.dp),
+            content = content,
+        )
+    }
+}
+
 @Composable
 private fun StorageCard(storage: LibraryStorage?, loading: Boolean, failed: Boolean, onRefresh: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     fun size(bytes: Long) = Formatter.formatShortFileSize(context, bytes)
-    Surface(color = colors.surface, shape = RoundedCornerShape(26.dp)) {
-        Column(Modifier.fillMaxWidth().padding(20.dp)) {
-            Text("存储占用", style = MaterialTheme.typography.titleMedium, color = colors.onSurfaceVariant)
+    Surface(color = colors.groupContainer, shape = RoundedCornerShape(28.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                GlyphBadge(Glyph.Storage, colors.primary, size = 36.dp, iconSize = 20.dp)
+                Spacer(Modifier.width(12.dp))
+                Text("存储占用", style = MaterialTheme.typography.titleMedium, color = colors.onSurfaceVariant)
+            }
             if (storage == null) {
-                when {
-                    failed -> TextButton(onClick = onRefresh) { Text("重试") }
-                    loading -> CircularProgressIndicator(Modifier.padding(top = 12.dp).size(24.dp), strokeWidth = 2.dp)
+                Box(Modifier.fillMaxWidth().height(132.dp), contentAlignment = Alignment.Center) {
+                    when {
+                        failed -> FilledTonalButton(onClick = onRefresh) { Text("重试") }
+                        loading -> LoadingIndicator(Modifier.size(44.dp))
+                    }
                 }
                 return@Column
             }
-            Text(size(storage.totalBytes), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.headlineLarge)
+            Text(size(storage.totalBytes), Modifier.padding(top = 14.dp), style = MaterialTheme.typography.displaySmall)
             val parts = listOf(
                 Triple("媒体文件", storage.mediaBytes, colors.primary),
-                Triple("缩略图", storage.thumbnailBytes, Color(0xFF8E83E6)),
-                Triple("索引与密钥", storage.indexBytes, Color(0xFF38A7A0)),
+                Triple("缩略图", storage.thumbnailBytes, colors.tertiary),
+                Triple("索引与密钥", storage.indexBytes, Color(0xFF2E9C94)),
             )
-            Row(Modifier.fillMaxWidth().padding(vertical = 14.dp).height(7.dp).clip(CircleShape).background(colors.surfaceContainer)) {
-                if (storage.totalBytes > 0) parts.forEach { (_, bytes, color) ->
-                    if (bytes > 0) Box(Modifier.weight(bytes.toFloat()).height(7.dp).background(color))
+            val grow = remember { Animatable(0f) }
+            LaunchedEffect(Unit) { grow.animateTo(1f, tween(900, easing = Motion.EmphasizedDecelerate)) }
+            val track = colors.surfaceContainerHighest
+            Canvas(Modifier.fillMaxWidth().padding(vertical = 16.dp).height(12.dp)) {
+                val radius = CornerRadius(size.height / 2f)
+                drawRoundRect(track, cornerRadius = radius)
+                val total = storage.totalBytes.toFloat().coerceAtLeast(1f)
+                val gap = 3.dp.toPx()
+                var x = 0f
+                parts.forEach { (_, bytes, color) ->
+                    val width = size.width * bytes / total * grow.value
+                    if (width >= 1f) {
+                        drawRoundRect(color, Offset(x, 0f), Size((width - gap).coerceAtLeast(size.height.coerceAtMost(width)), size.height), radius)
+                        x += width
+                    }
                 }
             }
             parts.forEach { (label, bytes, color) ->
-                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(7.dp).clip(CircleShape).background(color))
-                    Text(label, Modifier.weight(1f).padding(start = 9.dp), style = MaterialTheme.typography.bodyMedium)
+                Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(10.dp).clip(CircleShape).background(color))
+                    Text(label, Modifier.weight(1f).padding(start = 10.dp), style = MaterialTheme.typography.bodyMedium)
                     Text(size(bytes), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                 }
             }
-            HorizontalDivider(Modifier.padding(vertical = 10.dp), color = colors.outlineVariant)
+            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = colors.outlineVariant)
             Text("设备剩余 ${size(storage.freeBytes)}", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }
 
 @Composable
-private fun UpdatesCard(update: UpdateResult, onCheck: () -> Unit, onOpenLink: (String) -> Unit) {
+private fun UpdateRow(update: UpdateResult, onCheck: () -> Unit, onOpenLink: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Surface(color = colors.surface, shape = RoundedCornerShape(24.dp)) {
-        Column(Modifier.fillMaxWidth().padding(18.dp)) {
-            Text("版本与更新", style = MaterialTheme.typography.titleMedium)
-            Text("当前版本 ${BuildConfig.VERSION_NAME}", Modifier.padding(top = 4.dp), color = colors.onSurfaceVariant)
-            when (update) {
-                UpdateResult.Idle -> Unit
-                UpdateResult.Checking -> Text("正在查询 GitHub 发行版", Modifier.padding(top = 8.dp), color = colors.onSurfaceVariant)
-                is UpdateResult.Current -> Text("暂无可用更新 · 最新发行版 ${update.latest}", Modifier.padding(top = 8.dp), color = colors.onSurfaceVariant)
-                is UpdateResult.Available -> Text("发现新版本 ${update.version}", Modifier.padding(top = 8.dp), color = colors.primary)
-                UpdateResult.Failed -> Text("无法读取发行版，稍后重试或打开 GitHub", Modifier.padding(top = 8.dp), color = colors.onSurfaceVariant)
-            }
-            Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (update is UpdateResult.Available) {
-                    Button(onClick = { onOpenLink(update.download) }) { Text("下载更新") }
-                } else {
-                    Button(onClick = onCheck, enabled = update != UpdateResult.Checking) { Text("检查更新") }
+    val available = update as? UpdateResult.Available
+    SettingsRow(
+        glyph = if (available != null) Glyph.Sparkle else Glyph.Refresh,
+        title = "版本与更新",
+        subtitle = null,
+        onClick = null,
+        tint = if (available != null) colors.tertiary else colors.primary,
+        subtitleContent = {
+            Column {
+                Text("当前版本 ${BuildConfig.VERSION_NAME}", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                AnimatedContent(
+                    targetState = update,
+                    transitionSpec = { fadeIn(tween(220, 80)) togetherWith fadeOut(tween(120)) using SizeTransform(clip = false) },
+                    label = "updateStatus",
+                ) { result ->
+                    val status = when (result) {
+                        UpdateResult.Idle -> null
+                        UpdateResult.Checking -> "正在查询 GitHub 发行版"
+                        is UpdateResult.Current -> "暂无可用更新 · 最新发行版 ${result.latest}"
+                        is UpdateResult.Available -> "发现新版本 ${result.version}"
+                        UpdateResult.Failed -> "无法读取发行版，稍后重试或打开 GitHub"
+                    }
+                    if (status != null) {
+                        Text(
+                            status,
+                            color = if (result is UpdateResult.Available) colors.tertiary else colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
                 }
-                TextButton(onClick = { onOpenLink("${ReleaseUpdates.PROJECT}/releases") }) { Text("GitHub") }
+            }
+        },
+        trailing = {
+            val stage = when (update) {
+                UpdateResult.Checking -> 1
+                is UpdateResult.Available -> 2
+                else -> 0
+            }
+            AnimatedContent(
+                targetState = stage,
+                transitionSpec = {
+                    (scaleIn(spring(dampingRatio = 0.6f, stiffness = 500f), initialScale = 0.7f) + fadeIn()) togetherWith
+                        (scaleOut(tween(120), targetScale = 0.7f) + fadeOut(tween(120))) using SizeTransform(clip = false)
+                },
+                contentAlignment = Alignment.CenterEnd,
+                label = "updateAction",
+            ) { current ->
+                when (current) {
+                    1 -> LoadingIndicator(Modifier.size(40.dp))
+                    2 -> Button(onClick = { available?.let { onOpenLink(it.download) } }) { Text("下载更新") }
+                    else -> FilledTonalButton(onClick = onCheck) { Text("检查更新") }
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun BusyBanner(busy: String?) {
+    val colors = MaterialTheme.colorScheme
+    val last = remember { arrayOf(busy.orEmpty()) }
+    if (busy != null) last[0] = busy
+    AnimatedVisibility(
+        visible = busy != null,
+        enter = expandVertically(spring(dampingRatio = 0.9f, stiffness = 500f)) + fadeIn(),
+        exit = shrinkVertically(tween(220)) + fadeOut(tween(160)),
+    ) {
+        Surface(
+            color = colors.secondaryContainer,
+            contentColor = colors.onSecondaryContainer,
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier.padding(bottom = 10.dp),
+        ) {
+            Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.5.dp, color = colors.onSecondaryContainer)
+                Spacer(Modifier.width(12.dp))
+                Text(last[0], style = MaterialTheme.typography.bodyMedium)
             }
         }
+    }
+}
+
+@Composable
+private fun CountBadge(text: String) {
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.clip(CircleShape).background(colors.primary).padding(horizontal = 9.dp, vertical = 3.dp)) {
+        Text(text, color = colors.onPrimary, style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -173,12 +419,13 @@ private fun UpdatesCard(update: UpdateResult, onCheck: () -> Unit, onOpenLink: (
 internal fun SourceCleanupScreen(
     state: SettingsState,
     busy: String?,
+    thumbnail: suspend (MediaEntry) -> Bitmap?,
+    cachedThumbnail: (MediaEntry) -> Bitmap?,
     onBack: () -> Unit,
     onMoveSource: (SourceEntry) -> Unit,
     onMore: () -> Unit,
     onRefresh: () -> Unit,
 ) {
-    BackHandler(onBack = onBack)
     val colors = MaterialTheme.colorScheme
     val list = rememberLazyListState()
     val pending = state.storage?.pendingSources ?: 0
@@ -189,82 +436,155 @@ internal fun SourceCleanupScreen(
             }
         }
     }
-    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), contentAlignment = Alignment.TopCenter) {
-        LazyColumn(
-            modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(), state = list,
-            contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item { SettingsHeader("原件管理", onBack) }
-            item {
-                Text(
-                    busy ?: "已授权的原件可直接移出。旧记录可在本机查找内容一致的文件。",
-                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(bottom = 4.dp),
-                )
-            }
-            if (state.sources.isEmpty()) item {
-                Surface(color = colors.surface, shape = RoundedCornerShape(24.dp)) {
-                    Column(Modifier.fillMaxWidth().padding(20.dp)) {
-                        when {
-                            state.failed -> TextButton(onClick = onRefresh) { Text("重新载入") }
-                            state.loading -> CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                            else -> Text("没有待清理的源文件")
+    SettingsScaffold(
+        title = "原件管理",
+        subtitle = if (pending > 0) "$pending 项待处理" else null,
+        onBack = onBack,
+        list = list,
+    ) {
+        item(key = "intro") {
+            Surface(
+                color = colors.secondaryContainer.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(22.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
+            ) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    AnimatedContent(busy != null, label = "sourceIntroIcon") { working ->
+                        if (working) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.5.dp, color = colors.onSecondaryContainer)
+                        } else {
+                            Mark(Glyph.Info, colors.onSecondaryContainer, 20.dp)
                         }
                     }
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        busy ?: "已授权的原件可直接移出。旧记录可在本机查找内容一致的文件。",
+                        color = colors.onSecondaryContainer,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
             }
-            items(state.sources, key = { it.media.id }) { source ->
-                SourceCard(source, busy == null, onMoveSource)
+        }
+        if (state.sources.isEmpty()) item(key = "empty") { EmptySources(state, onRefresh) }
+        itemsIndexed(state.sources, key = { _, source -> source.media.id }) { index, source ->
+            SourceRow(
+                source = source,
+                enabled = busy == null,
+                shape = groupShape(index, state.sources.size),
+                thumbnail = thumbnail,
+                cachedThumbnail = cachedThumbnail,
+                onMove = onMoveSource,
+                modifier = Modifier.animateItem(),
+            )
+        }
+    }
+}
+
+private fun groupShape(index: Int, count: Int): Shape {
+    val outer = 24.dp
+    val inner = 6.dp
+    return RoundedCornerShape(
+        topStart = if (index == 0) outer else inner,
+        topEnd = if (index == 0) outer else inner,
+        bottomEnd = if (index == count - 1) outer else inner,
+        bottomStart = if (index == count - 1) outer else inner,
+    )
+}
+
+@Composable
+private fun EmptySources(state: SettingsState, onRefresh: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(color = colors.groupContainer, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.padding(horizontal = 24.dp, vertical = 36.dp).fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            when {
+                state.failed -> {
+                    Text("无法载入原件列表", style = MaterialTheme.typography.titleMedium)
+                    FilledTonalButton(onClick = onRefresh) { Text("重新载入") }
+                }
+                state.loading -> LoadingIndicator(Modifier.size(48.dp))
+                else -> {
+                    GlyphBadge(Glyph.Check, colors.primary, size = 64.dp, iconSize = 32.dp)
+                    Text("没有待清理的源文件", style = MaterialTheme.typography.titleMedium)
+                    Text("库内媒体的原件都已处理。", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun SourceCard(source: SourceEntry, enabled: Boolean, onMove: (SourceEntry) -> Unit) {
+private fun SourceRow(
+    source: SourceEntry,
+    enabled: Boolean,
+    shape: Shape,
+    thumbnail: suspend (MediaEntry) -> Bitmap?,
+    cachedThumbnail: (MediaEntry) -> Bitmap?,
+    onMove: (SourceEntry) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
-    Surface(color = colors.surface, shape = RoundedCornerShape(22.dp)) {
-        Column(Modifier.fillMaxWidth().padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Mark(if (source.media.video) Glyph.Video else Glyph.Image, colors.primary, 21.dp)
-                Spacer(Modifier.width(11.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(source.media.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    val detail = Formatter.formatShortFileSize(context, source.media.bytes)
-                    val status = if (source.writable) "已授权" else "待查找原件"
-                    Text("$detail · $status", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-            Row(Modifier.align(Alignment.End)) {
-                if (source.writable) {
-                    TextButton(onClick = { onMove(source) }, enabled = enabled) { Text("移出原件", color = colors.error) }
+    val media = source.media
+    val image by produceState(remember(media.id) { cachedThumbnail(media) }, media.id) {
+        if (value == null) value = thumbnail(media)
+    }
+    Surface(color = colors.groupContainer, shape = shape, modifier = modifier.fillMaxWidth().padding(bottom = 2.dp)) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)).background(colors.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                val bitmap = image
+                if (bitmap != null) {
+                    Image(remember(bitmap) { bitmap.asImageBitmap() }, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 } else {
-                    TextButton(onClick = { onMove(source) }, enabled = enabled) { Text("查找原件") }
+                    Mark(
+                        when {
+                            media.video -> Glyph.Video
+                            media.audio -> Glyph.Music
+                            else -> Glyph.Image
+                        },
+                        colors.onSurfaceVariant, 22.dp,
+                    )
+                }
+                if (media.video && bitmap != null) {
+                    Box(
+                        Modifier.align(Alignment.BottomEnd).padding(4.dp).size(16.dp)
+                            .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) { Mark(Glyph.Play, Color.White, 9.dp) }
+                }
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(media.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val detail = Formatter.formatShortFileSize(context, media.bytes)
+                val status = if (source.writable) "已授权" else "待查找原件"
+                Row(Modifier.padding(top = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(if (source.writable) colors.primary else colors.tertiary))
+                    Spacer(Modifier.width(6.dp))
+                    Text("$detail · $status", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            if (source.writable) {
+                FilledTonalButton(
+                    onClick = { onMove(source) },
+                    enabled = enabled,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = colors.errorContainer, contentColor = colors.onErrorContainer,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                ) { Text("移出原件") }
+            } else {
+                OutlinedButton(onClick = { onMove(source) }, enabled = enabled, contentPadding = PaddingValues(horizontal = 14.dp)) {
+                    Text("查找原件")
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun SettingsPage(content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit) {
-    Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), contentAlignment = Alignment.TopCenter) {
-        LazyColumn(
-            modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth(),
-            contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp),
-            content = content,
-        )
-    }
-}
-
-@Composable
-private fun SettingsHeader(title: String, onBack: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth()) {
-        Surface(color = colors.surface, shape = CircleShape) {
-            IconButton(onClick = onBack) { Mark(Glyph.Back, colors.onSurface, 22.dp, "返回") }
-        }
-        Text(title, modifier = Modifier.padding(top = 14.dp), style = MaterialTheme.typography.headlineLarge)
     }
 }

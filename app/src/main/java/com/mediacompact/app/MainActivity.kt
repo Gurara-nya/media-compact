@@ -1,19 +1,77 @@
 package com.mediacompact.app
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Bundle
+import android.graphics.Color
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+
+private val LightScrim = Color.argb(0xE6, 0xFF, 0xFF, 0xFF)
+private val DarkScrim = Color.argb(0x80, 0x1B, 0x1B, 0x1B)
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<LibraryViewModel>()
+    private val screenOff = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = model.onScreenOff()
+    }
+    private val pip = PipController(this)
+    private val pipToggle = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = pip.toggle()
+    }
+
+    override fun onDestroy() {
+        unregisterReceiver(screenOff)
+        unregisterReceiver(pipToggle)
+        super.onDestroy()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // The hint also fires when the app opens one of its own pickers; that is not leaving.
+        if (!model.externalPending) pip.onUserLeaveHint()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
-        setContent { CompactTheme { MediaCompactApp(model) } }
+        lifecycle.addObserver(LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && !isChangingConfigurations) model.onAppHidden()
+            if (event == Lifecycle.Event.ON_RESUME) pip.floated = false
+        })
+        addOnPictureInPictureModeChangedListener { info ->
+            pip.onModeChanged(info.isInPictureInPictureMode)
+            // Expanded back from the floating window: with auto lock on, that is a return to the app.
+            if (!info.isInPictureInPictureMode && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) model.onFloatingEnded()
+        }
+        ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(this, pipToggle, IntentFilter(PipController.ACTION_TOGGLE), ContextCompat.RECEIVER_NOT_EXPORTED)
+        setContent {
+            // Re-apply the bar styles when the theme flips at runtime so the icons always contrast with the app.
+            val dark = isSystemInDarkTheme()
+            DisposableEffect(dark) {
+                enableEdgeToEdge(
+                    statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark },
+                    navigationBarStyle = SystemBarStyle.auto(LightScrim, DarkScrim) { dark },
+                )
+                onDispose { }
+            }
+            CompositionLocalProvider(LocalPip provides pip) {
+                CompactTheme { MediaCompactApp(model) }
+            }
+        }
     }
 }

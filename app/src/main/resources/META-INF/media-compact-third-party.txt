@@ -14,6 +14,10 @@ Copyright JetBrains s.r.o. and contributors
 https://github.com/JetBrains/kotlin
 https://github.com/Kotlin/kotlinx.coroutines
 
+Guava
+Copyright The Guava Authors
+https://github.com/google/guava
+
 Gson and Error Prone Annotations
 Copyright Google LLC
 https://github.com/google/gson

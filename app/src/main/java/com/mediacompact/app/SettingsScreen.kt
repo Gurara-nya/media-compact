@@ -83,6 +83,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.text.DateFormat
 import java.util.Date
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 
 @Composable
 internal fun SettingsScreen(
@@ -90,6 +92,7 @@ internal fun SettingsScreen(
     busy: String?,
     onBack: () -> Unit,
     onCleanup: () -> Unit,
+    onDuplicates: () -> Unit,
     onCreateBackup: () -> Unit,
     onRestoreBackup: () -> Unit,
     onCheckUpdates: () -> Unit,
@@ -110,6 +113,10 @@ internal fun SettingsScreen(
         item(key = "library-title") { SectionTitle("媒体库") }
         item(key = "library") {
             SettingsGroup {
+                SettingsRow(
+                    Glyph.Copy, "查找重复文件", "找出内容完全相同的文件，删除多余的副本", onDuplicates,
+                    trailing = { Mark(Glyph.ChevronRight, colors.onSurfaceVariant, 20.dp) },
+                )
                 SettingsRow(
                     Glyph.Folder, "原件管理", "查看和移出已导入媒体的原件", onCleanup,
                     trailing = {
@@ -197,7 +204,7 @@ internal fun SettingsScreen(
                     )
                 }
                 Text(
-                    "用密码保护备份包，可在另一部手机上恢复。",
+                    "备份包含全部媒体及收藏、标签、封面、链接、时间标记和设置，用密码保护，可在另一部手机上恢复。",
                     Modifier.padding(start = 8.dp, top = 8.dp),
                     color = colors.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
@@ -584,6 +591,254 @@ private fun SourceRow(
                 OutlinedButton(onClick = { onMove(source) }, enabled = enabled, contentPadding = PaddingValues(horizontal = 14.dp)) {
                     Text("查找原件")
                 }
+            }
+        }
+    }
+}
+
+/** The copy a duplicate group keeps by default: the one the user did the most with, else the earliest import. */
+private fun preferredKeep(group: List<MediaEntry>): MediaEntry = group.maxWith(
+    compareBy<MediaEntry>(
+        { (if (it.marked) 1 else 0) + it.tags.size + (if (it.link != null) 1 else 0) + it.covers.size },
+        { -it.imported },
+    ),
+)
+
+/**
+ * Finds files whose content is identical and removes the extra copies. Each group keeps one copy (tap another to
+ * keep that one instead); what the user added to the removed copies is carried over to the one that stays.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun DuplicatesScreen(
+    scan: DuplicateScan,
+    busy: String?,
+    thumbnail: suspend (MediaEntry) -> Bitmap?,
+    cachedThumbnail: (MediaEntry) -> Bitmap?,
+    onBack: () -> Unit,
+    onScan: () -> Unit,
+    onCancel: () -> Unit,
+    onRemove: (List<Pair<MediaEntry, List<MediaEntry>>>) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val groups = (scan as? DuplicateScan.Found)?.groups.orEmpty()
+    var keeps by remember(groups) { mutableStateOf(groups.associate { it.first().id to preferredKeep(it).id }) }
+    var confirm by remember { mutableStateOf(false) }
+    // Always a fresh search when the page opens: the library may have changed since the last one.
+    LaunchedEffect(Unit) { onScan() }
+    val plan = remember(groups, keeps) {
+        groups.map { group ->
+            val keep = group.firstOrNull { it.id == keeps[group.first().id] } ?: group.first()
+            keep to group.filterNot { it.id == keep.id }
+        }
+    }
+    val removeCount = plan.sumOf { it.second.size }
+    val freed = plan.sumOf { group -> group.second.sumOf { it.bytes } }
+    Box(Modifier.fillMaxSize()) {
+        SettingsScaffold(
+            title = "重复文件",
+            subtitle = when {
+                scan is DuplicateScan.Found && groups.isNotEmpty() ->
+                    "${groups.size} 组 · 可释放 ${Formatter.formatShortFileSize(context, freed)}"
+                else -> null
+            },
+            onBack = onBack,
+            list = rememberLazyListState(),
+        ) {
+            when (scan) {
+                DuplicateScan.Idle -> item(key = "idle") {
+                    Column(Modifier.fillMaxWidth().padding(top = 48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        GlyphBadge(Glyph.Copy, colors.primary, size = 72.dp, iconSize = 34.dp)
+                        Spacer(Modifier.height(20.dp))
+                        Text("查找内容完全相同的文件", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(16.dp))
+                        FilledTonalButton(onClick = onScan) { Text("开始查找") }
+                    }
+                }
+                is DuplicateScan.Scanning -> item(key = "scanning") {
+                    val progress = scan
+                    Column(
+                        Modifier.fillMaxWidth().padding(top = 48.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        LoadingIndicator(Modifier.size(64.dp))
+                        Spacer(Modifier.height(20.dp))
+                        Text("正在比对文件内容", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (progress.total > 0) "已核对 ${progress.done} / ${progress.total} 个大小相同的文件" else "先按大小找出可能重复的文件",
+                            Modifier.padding(top = 6.dp), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Spacer(Modifier.height(20.dp))
+                        OutlinedButton(onClick = onCancel) { Text("停止") }
+                    }
+                }
+                DuplicateScan.Failed -> item(key = "failed") {
+                    Column(Modifier.fillMaxWidth().padding(top = 48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        GlyphBadge(Glyph.Copy, colors.error, size = 72.dp, iconSize = 34.dp)
+                        Spacer(Modifier.height(20.dp))
+                        Text("暂时无法完成查找", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(16.dp))
+                        FilledTonalButton(onClick = onScan) { Text("重试") }
+                    }
+                }
+                is DuplicateScan.Found -> if (groups.isEmpty()) {
+                    item(key = "none") {
+                        Column(Modifier.fillMaxWidth().padding(top = 48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            GlyphBadge(Glyph.Check, colors.primary, size = 72.dp, iconSize = 34.dp)
+                            Spacer(Modifier.height(20.dp))
+                            Text("没有重复的文件", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "媒体库里每个文件的内容都不相同。", Modifier.padding(top = 6.dp),
+                                color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Spacer(Modifier.height(16.dp))
+                            OutlinedButton(onClick = onScan) { Text("重新查找") }
+                        }
+                    }
+                } else {
+                    item(key = "hint") {
+                        Text(
+                            "内容完全相同的文件放在一组。点按要保留的那份，其余的会删除；它们的收藏、标签、链接和封面会合并到保留的文件上。",
+                            Modifier.padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 12.dp),
+                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    groups.forEach { group ->
+                        val groupKey = group.first().id
+                        item(key = "group-$groupKey") {
+                            Column(Modifier.padding(bottom = 16.dp)) {
+                                Text(
+                                    "${group.size} 份相同的文件 · 每份 ${Formatter.formatShortFileSize(context, group.first().bytes)}",
+                                    Modifier.padding(start = 8.dp, bottom = 8.dp),
+                                    style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant,
+                                )
+                                SettingsGroup {
+                                    group.forEach { entry ->
+                                        DuplicateRow(
+                                            entry = entry,
+                                            keep = keeps[groupKey] == entry.id,
+                                            enabled = busy == null,
+                                            thumbnail = thumbnail,
+                                            cachedThumbnail = cachedThumbnail,
+                                            onKeep = { keeps = keeps + (groupKey to entry.id) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item(key = "space") { Spacer(Modifier.height(96.dp)) }
+                }
+            }
+        }
+        AnimatedVisibility(
+            visible = removeCount > 0,
+            modifier = Modifier.align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.navigationBarsIgnoringVisibility.only(WindowInsetsSides.Bottom))
+                .padding(16.dp),
+            enter = fadeIn() + scaleIn(spring(dampingRatio = 0.7f, stiffness = 500f), initialScale = 0.9f),
+            exit = fadeOut() + scaleOut(targetScale = 0.9f),
+        ) {
+            Button(
+                onClick = { confirm = true },
+                enabled = busy == null,
+                colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError),
+                modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().height(52.dp),
+            ) {
+                Mark(Glyph.Trash, colors.onError, 18.dp)
+                Spacer(Modifier.width(8.dp))
+                Text("删除 $removeCount 个重复项 · 释放 ${Formatter.formatShortFileSize(context, freed)}")
+            }
+        }
+    }
+    if (confirm) {
+        ConfirmDialog(
+            glyph = Glyph.Trash,
+            title = "删除 $removeCount 个重复项？",
+            text = "每组保留一份。被删除副本的收藏、标签、链接、时间标记和封面会合并到保留的文件上。库内的加密副本删除后无法恢复。",
+            confirm = "删除",
+            destructive = true,
+            confirmEnabled = busy == null,
+            onConfirm = {
+                confirm = false
+                onRemove(plan)
+            },
+            onDismiss = { confirm = false },
+        )
+    }
+}
+
+@Composable
+private fun DuplicateRow(
+    entry: MediaEntry,
+    keep: Boolean,
+    enabled: Boolean,
+    thumbnail: suspend (MediaEntry) -> Bitmap?,
+    cachedThumbnail: (MediaEntry) -> Bitmap?,
+    onKeep: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val image by produceState(remember(entry.id) { cachedThumbnail(entry) }, entry.id) {
+        if (value == null) value = thumbnail(entry)
+    }
+    Surface(
+        onClick = onKeep,
+        enabled = enabled && !keep,
+        color = if (keep) colors.secondaryContainer else colors.groupContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)).background(colors.surfaceContainerHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                val bitmap = image
+                if (bitmap != null) {
+                    Image(remember(bitmap) { bitmap.asImageBitmap() }, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                } else {
+                    Mark(
+                        when {
+                            entry.video -> Glyph.Video
+                            entry.audio -> Glyph.Music
+                            else -> Glyph.Image
+                        },
+                        colors.onSurfaceVariant, 22.dp,
+                    )
+                }
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(entry.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val extras = buildList {
+                    if (entry.imported > 0) add(DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(entry.imported)) + " 导入")
+                    if (entry.marked) add("已收藏")
+                    if (entry.tags.isNotEmpty()) add("${entry.tags.size} 个标签")
+                    if (entry.link != null) add("有链接")
+                    if (entry.covers.isNotEmpty()) add("${entry.covers.size} 张封面")
+                }
+                Text(
+                    extras.joinToString(" · "), Modifier.padding(top = 3.dp),
+                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            AnimatedContent(
+                targetState = keep,
+                transitionSpec = {
+                    (fadeIn(tween(160)) + scaleIn(spring(dampingRatio = 0.6f, stiffness = 600f), initialScale = 0.7f)) togetherWith
+                        (fadeOut(tween(100)) + scaleOut(targetScale = 0.7f))
+                },
+                label = "duplicateKeep",
+            ) { kept ->
+                Text(
+                    if (kept) "保留" else "删除",
+                    Modifier.background(if (kept) colors.primary else colors.errorContainer, CircleShape)
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                    color = if (kept) colors.onPrimary else colors.onErrorContainer,
+                    style = MaterialTheme.typography.labelLarge,
+                )
             }
         }
     }

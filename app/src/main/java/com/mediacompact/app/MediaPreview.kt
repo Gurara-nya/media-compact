@@ -440,8 +440,9 @@ private fun SharedTransitionScope.ViewerPage(
     player: (@Composable (poster: @Composable () -> Unit) -> Unit)?,
 ) {
     val scope = rememberCoroutineScope()
-    val thumbnail by produceState(remember(entry.id) { model.cachedThumbnail(entry) }, entry.id) {
-        if (value == null) value = model.thumbnail(entry)
+    // The item's own picture: a video with covers still shows its own frame here, in the video's shape.
+    val thumbnail by produceState(remember(entry.id) { model.cachedFrame(entry) }, entry.id) {
+        if (value == null) value = model.frame(entry)
     }
     // Decode the full picture only for the settled page once the opening morph is done; neighbours keep the thumbnail.
     val wantFull = shared && entered && !entry.video
@@ -950,6 +951,14 @@ private fun DetailsSheet(entry: MediaEntry, model: LibraryViewModel, onDismiss: 
                         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(entry.imported)),
                     )
                 }
+                entry.link?.let { link ->
+                    DetailRow(Glyph.Link, "链接", link, onClick = {
+                        runCatching {
+                            context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link)))
+                        }
+                    })
+                }
+                if (entry.video && entry.covers.isNotEmpty()) DetailRow(Glyph.Stack, "封面", "${entry.covers.size} 张")
                 if (entry.local) {
                     DetailRow(Glyph.Folder, "位置", "本机文件，未加入媒体库")
                 } else {
@@ -962,16 +971,21 @@ private fun DetailsSheet(entry: MediaEntry, model: LibraryViewModel, onDismiss: 
 }
 
 @Composable
-private fun DetailRow(glyph: Glyph, label: String, value: String) {
+private fun DetailRow(glyph: Glyph, label: String, value: String, onClick: (() -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
     Row(
-        Modifier.fillMaxWidth().background(colors.groupContainer).padding(horizontal = 16.dp, vertical = 13.dp),
+        Modifier.fillMaxWidth().background(colors.groupContainer)
+            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Mark(glyph, colors.primary, 20.dp)
         Spacer(Modifier.width(14.dp))
         Text(label, Modifier.width(76.dp), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-        Text(value, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        Text(
+            value, Modifier.weight(1f), color = if (onClick != null) colors.primary else Color.Unspecified,
+            style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

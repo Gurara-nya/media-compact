@@ -98,6 +98,38 @@ internal class PrivacyLock(context: Context) {
         }
     }
 
+    /** The PIN as stored (salted hash and length) for a backup; null while the default PIN is in use. */
+    fun exportPin(): Pair<String, Int>? = preferences.getString(KEY_HASH, null)?.let { it to pinLength }
+
+    /** Whether a stored PIN from a backup has the shape this version writes: a 16-byte salt and a 32-byte hash. */
+    fun validStoredPin(stored: String, length: Int): Boolean {
+        if (length !in 4..8) return false
+        val parts = stored.split(':')
+        if (parts.size != 2) return false
+        val salt = runCatching { Base64.decode(parts[0], Base64.NO_WRAP) }.getOrNull()
+        val hash = runCatching { Base64.decode(parts[1], Base64.NO_WRAP) }.getOrNull()
+        return salt?.size == 16 && hash?.size == 32
+    }
+
+    /**
+     * Takes over the PIN of a backup once the user has typed it ([pin], checked against [stored]), and only while
+     * this phone still uses the default PIN: nobody can end up locked out by a PIN they do not know. Slow on
+     * purpose, so call it off the main thread. Clears [pin].
+     */
+    fun importPin(stored: String, length: Int, pin: CharArray): Boolean {
+        try {
+            if (!usingDefaultPin || !validStoredPin(stored, length) || pin.size != length) return false
+            val parts = stored.split(':')
+            val salt = Base64.decode(parts[0], Base64.NO_WRAP)
+            val expected = Base64.decode(parts[1], Base64.NO_WRAP)
+            if (!MessageDigest.isEqual(derive(pin, salt), expected)) return false
+            preferences.edit().putString(KEY_HASH, stored).putInt(KEY_LENGTH, length).apply()
+            return true
+        } finally {
+            pin.fill('\u0000')
+        }
+    }
+
     private fun matches(pin: CharArray): Boolean {
         val stored = preferences.getString(KEY_HASH, null) ?: return pin.contentEquals(DEFAULT_PIN.toCharArray())
         val parts = stored.split(':')

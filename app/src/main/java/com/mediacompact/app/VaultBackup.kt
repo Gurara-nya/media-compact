@@ -25,9 +25,15 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
+/**
+ * Password-protected backup of the whole library. Version 3 also carries each item's link, its cover bindings and
+ * the app's settings; versions 1 and 2 are still read.
+ */
 internal object VaultBackup {
     private val legacyMagic = "MCVAULT1".encodeToByteArray()
-    private val magic = "MCVAULT2".encodeToByteArray()
+    private val labelledMagic = "MCVAULT2".encodeToByteArray()
+    private val magic = "MCVAULT3".encodeToByteArray()
+    private const val MAX_SETTINGS = 256
     private const val SALT_SIZE = 16
     private const val MAX_KEYSET = 64 * 1024
     private const val MAX_STRING = 64 * 1024
@@ -36,11 +42,12 @@ internal object VaultBackup {
     suspend fun write(
         destination: OutputStream,
         password: CharArray,
+        settings: Map<String, String>,
         media: List<MediaEntry>,
         markers: (MediaEntry) -> List<TimeMarker>,
         open: (MediaEntry) -> InputStream,
     ) {
-        require(media.size <= MAX_RECORDS)
+        require(media.size <= MAX_RECORDS && settings.size <= MAX_SETTINGS)
         StreamingAeadConfig.register()
         val salt = ByteArray(SALT_SIZE).also(SecureRandom()::nextBytes)
         val context = magic + salt
@@ -54,13 +61,20 @@ internal object VaultBackup {
             outer.write(wrapped)
             val primitive = keyset.getPrimitive(RegistryConfiguration.get(), StreamingAead::class.java)
             DataOutputStream(primitive.newEncryptingStream(outer, context)).use { output ->
+                output.writeInt(settings.size)
+                settings.forEach { (key, value) ->
+                    output.writeString(key)
+                    output.writeString(value)
+                }
                 output.writeInt(media.size)
                 for (item in media) {
                     coroutine.ensureActive()
                     output.writeString(item.name)
                     output.writeString(item.mime)
                     output.writeLong(item.bytes)
-                    output.writeAnnotations(MediaAnnotations(item.marked, item.tags, markers(item)))
+                    output.writeAnnotations(
+                        MediaAnnotations(item.marked, item.tags, markers(item), link = item.link, key = item.id, covers = item.covers),
+                    )
                     open(item).use { input ->
                         var remaining = item.bytes
                         while (remaining > 0) {
@@ -80,6 +94,7 @@ internal object VaultBackup {
     suspend fun read(
         source: InputStream,
         password: CharArray,
+        onSettings: (Map<String, String>) -> Unit,
         restore: suspend (String, String, MediaAnnotations, InputStream) -> Unit,
     ) {
         StreamingAeadConfig.register()
@@ -87,7 +102,8 @@ internal object VaultBackup {
         DataInputStream(BufferedInputStream(source)).use { outer ->
             val signature = outer.readField(magic.size)
             val legacy = signature.contentEquals(legacyMagic)
-            if (!legacy && !signature.contentEquals(magic)) throw IOException("Unrecognized media backup")
+            val current = signature.contentEquals(magic)
+            if (!legacy && !current && !signature.contentEquals(labelledMagic)) throw IOException("Unrecognized media backup")
             val salt = outer.readField(SALT_SIZE)
             val context = signature + salt
             val keyLength = outer.readInt()
@@ -95,6 +111,11 @@ internal object VaultBackup {
             val keyset = TinkProtoKeysetFormat.parseEncryptedKeyset(outer.readField(keyLength), passwordAead(password, salt), context)
             val primitive = keyset.getPrimitive(RegistryConfiguration.get(), StreamingAead::class.java)
             DataInputStream(BufferedInputStream(primitive.newDecryptingStream(outer, context))).use { input ->
+                if (current) {
+                    val settingCount = input.readInt()
+                    if (settingCount !in 0..MAX_SETTINGS) throw IOException("Invalid settings count")
+                    onSettings(buildMap { repeat(settingCount) { put(input.readString(), input.readString()) } })
+                }
                 val count = input.readInt()
                 if (count !in 0..MAX_RECORDS) throw IOException("Invalid backup item count")
                 repeat(count) {
@@ -105,7 +126,7 @@ internal object VaultBackup {
                     if (bytes <= 0 || !supportedMime(mime)) {
                         throw IOException("Invalid media record")
                     }
-                    val annotations = if (legacy) MediaAnnotations() else input.readAnnotations(mime.startsWith("video/"))
+                    val annotations = if (legacy) MediaAnnotations() else input.readAnnotations(mime.startsWith("video/"), current)
                     restore(name, mime, annotations, RecordInput(input, bytes))
                 }
                 if (input.read() != -1) throw IOException("Unexpected data at the end of the backup")
@@ -125,9 +146,15 @@ internal object VaultBackup {
             writeLong(marker.timeMs)
             writeString(marker.label)
         }
+        if (annotations.covers.size > MAX_RECORDS) throw IOException("Too many covers")
+        writeString(annotations.key.orEmpty())
+        writeBoolean(annotations.link != null)
+        annotations.link?.let { writeString(it) }
+        writeInt(annotations.covers.size)
+        annotations.covers.forEach { writeString(it) }
     }
 
-    private suspend fun DataInputStream.readAnnotations(video: Boolean): MediaAnnotations {
+    private suspend fun DataInputStream.readAnnotations(video: Boolean, extended: Boolean): MediaAnnotations {
         val coroutine = currentCoroutineContext()
         val marked = readBoolean()
         val tagCount = readInt()
@@ -148,7 +175,19 @@ internal object VaultBackup {
                 add(TimeMarker(UUID.randomUUID().toString(), time, readString()))
             }
         }
-        return MediaAnnotations(marked, tags, markers)
+        if (!extended) return MediaAnnotations(marked, tags, markers)
+        val key = readString().takeIf { it.isNotEmpty() }
+        // A link that no longer looks valid is dropped rather than failing the whole restore.
+        val link = if (readBoolean()) normalizeLink(readString()) else null
+        val coverCount = readInt()
+        if (coverCount !in 0..MAX_RECORDS) throw IOException("Invalid cover count")
+        val covers = buildList {
+            repeat(coverCount) {
+                coroutine.ensureActive()
+                add(readString())
+            }
+        }
+        return MediaAnnotations(marked, tags, markers, link = link, key = key, covers = if (video) covers else emptyList())
     }
 
     private fun DataOutputStream.writeString(value: String) {

@@ -96,6 +96,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -109,6 +110,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
@@ -134,7 +136,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.selected
@@ -179,6 +183,9 @@ internal class TileRegistry {
         headers.remove(key)
     }
 
+    /** Where a tile is on screen, for animations that start from it. */
+    fun boundsOf(key: String): Rect? = tiles[key]?.takeIf { it.isAttached }?.boundsInRoot()
+
     /** Key of the tile under [position]; null over a section header, which floats above the tiles beneath it. */
     fun idAt(position: Offset): String? {
         val parent = grid?.takeIf { it.isAttached } ?: return null
@@ -203,6 +210,23 @@ internal data class GallerySection(
     val tag: MediaTag?,
     val items: List<MediaEntry>,
 )
+
+/**
+ * The section a viewer was opened from, with its members as they were then. While the viewer is open or closing
+ * the grid keeps showing it that way, so the page can fly back to its tile even if an edit moved the item out.
+ */
+internal data class FrozenSection(val section: GallerySection, val index: Int)
+
+/** [gallerySections] with [frozen] put back in place of (or where it was, if gone from) the live sections. */
+internal fun gallerySections(state: LibraryState, frozen: FrozenSection?): List<GallerySection> {
+    val live = gallerySections(state)
+    if (frozen == null) return live
+    val byId = state.items.associateBy { it.id }
+    val kept = frozen.section.copy(items = frozen.section.items.mapNotNull { byId[it.id] })
+    if (kept.items.isEmpty()) return live
+    val at = live.indexOfFirst { it.key == kept.key }
+    return live.toMutableList().also { if (at >= 0) it[at] = kept else it.add(frozen.index.coerceIn(0, it.size), kept) }
+}
 
 /** Splits the loaded items into sections; an item with several tags shows up under each of them. */
 internal fun gallerySections(state: LibraryState): List<GallerySection> {
@@ -253,6 +277,8 @@ internal fun Gallery(
     onMoveSources: (List<String>) -> Unit,
     onLock: (Offset) -> Unit,
     onPlayAudio: (MediaEntry, List<MediaEntry>?) -> Unit,
+    onPeek: (MediaEntry, String?, Rect?) -> Unit,
+    frozen: FrozenSection?,
     playingId: String?,
     playing: Boolean,
     miniPlayer: Boolean,
@@ -273,8 +299,8 @@ internal fun Gallery(
     var deletingTag by remember { mutableStateOf<MediaTag?>(null) }
     val dock by animateDpAsState(if (miniPlayer && !selecting) 80.dp else 0.dp, Motion.smooth(), label = "miniDock")
 
-    val sections = remember(state.items, state.catalogTags, state.filter, state.grouped) {
-        if (state.grouped) gallerySections(state) else emptyList()
+    val sections = remember(state.items, state.catalogTags, state.filter, state.grouped, frozen) {
+        if (state.grouped) gallerySections(state, frozen) else emptyList()
     }
     val tiles = remember(state.items, sections, state.collapsed, state.grouped) {
         if (!state.grouped) {
@@ -482,6 +508,7 @@ internal fun Gallery(
                                 },
                                 onLongPress = { toggle(entry.id) },
                                 modifier = Modifier.animateItem(fadeInSpec = tween(220), placementSpec = placement, fadeOutSpec = tween(160)),
+                                onPeek = { onPeek(entry, cell.section, registry.boundsOf(cell.key)) },
                             )
                         }
                         LazyVerticalGrid(
@@ -510,6 +537,7 @@ internal fun Gallery(
                                             pinching = false
                                         }
                                     },
+                                    onPeek = { cell -> onPeek(cell.entry, cell.section, registry.boundsOf(cell.key)) },
                                     haptics = haptics,
                                     scope = scope,
                                 )
@@ -609,9 +637,21 @@ internal fun Gallery(
                 exit = slideOutVertically(tween(200, easing = Motion.EmphasizedAccelerate)) { it } + fadeOut(tween(160)),
                 label = "quickTags",
             ) {
+                // One video picked together with pictures: those pictures can become the video's covers.
+                val coverTarget = selectedEntries.singleOrNull { it.video }
+                val coverImages = selectedEntries.filter { !it.video && !it.audio }
+                val canStack = coverTarget != null && coverImages.isNotEmpty() && coverImages.size == selectedEntries.size - 1
                 QuickTagBar(
                     selected = selectedEntries,
                     catalog = state.catalogTags,
+                    onCovers = if (canStack) {
+                        {
+                            model.bindCovers(coverTarget, coverImages)
+                            onSelectionChange(emptySet())
+                        }
+                    } else {
+                        null
+                    },
                     onFavorite = { model.toggleMarked(selectedEntries) },
                     onTag = { tag -> model.toggleTag(selectedEntries, tag) },
                     onNewTag = { naming = TagNaming.Create },
@@ -997,10 +1037,13 @@ private fun SelectionBar(onClear: () -> Unit, onSelectAll: () -> Unit, onMove: (
     }
 }
 
+/** How much longer than a long press a finger must rest on a tile, without moving, to open its peek. */
+private const val PeekExtraMillis = 500L
+
 /**
- * Grid-level gestures that tiles cannot express on their own: pinch to change the column count, and long-press
- * then drag to select a range with edge auto-scroll. Runs on the initial pass so it can claim the pointer
- * before the grid starts scrolling.
+ * Grid-level gestures that tiles cannot express on their own: pinch to change the column count, long-press then
+ * drag to select a range with edge auto-scroll, and a longer, still hold that opens a tile's peek. Runs on the
+ * initial pass so it can claim the pointer before the grid starts scrolling.
  */
 private fun Modifier.galleryGestures(
     grid: LazyGridState,
@@ -1013,6 +1056,7 @@ private fun Modifier.galleryGestures(
     onColumns: (Int) -> Unit,
     onPinch: (Float) -> Unit,
     onPinchEnd: () -> Unit,
+    onPeek: (GridTile) -> Unit,
     haptics: HapticFeedback,
     scope: CoroutineScope,
 ): Modifier = pointerInput(grid, registry, maxColumns) {
@@ -1038,7 +1082,7 @@ private fun Modifier.galleryGestures(
                 pinchColumns(columns, maxColumns, onColumns, onPinch, haptics)
                 onPinchEnd()
             }
-            null -> dragSelect(down, grid, registry, tiles, selection, onSelection, haptics, scope)
+            null -> dragSelect(down, grid, registry, tiles, selection, onSelection, onPeek, haptics, scope)
             else -> Unit
         }
     }
@@ -1081,6 +1125,10 @@ private suspend fun AwaitPointerEventScope.pinchColumns(
     }
 }
 
+/**
+ * After a long press the tile is armed. Moving the finger starts a range selection, lifting it selects the tile,
+ * and keeping it still for another [PeekExtraMillis] opens the peek instead, so the two never fight over one gesture.
+ */
 private suspend fun AwaitPointerEventScope.dragSelect(
     down: PointerInputChange,
     grid: LazyGridState,
@@ -1088,6 +1136,7 @@ private suspend fun AwaitPointerEventScope.dragSelect(
     tiles: () -> List<GridTile>,
     selection: () -> Set<String>,
     onSelection: (Set<String>) -> Unit,
+    onPeek: (GridTile) -> Unit,
     haptics: HapticFeedback,
     scope: CoroutineScope,
 ) {
@@ -1097,10 +1146,17 @@ private suspend fun AwaitPointerEventScope.dragSelect(
     val adding = tiles()[anchor].entry.id !in before
     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
     var last = anchor
+    var started = false
     fun select(target: Int) {
         val list = tiles()
         val range = (minOf(anchor, target)..maxOf(anchor, target)).mapNotNull { list.getOrNull(it)?.entry?.id }
         onSelection(if (adding) before + range else before - range.toSet())
+    }
+    fun start() {
+        if (!started) {
+            started = true
+            select(anchor)
+        }
     }
     fun track(position: Offset) {
         val key = registry.idAt(position) ?: return
@@ -1111,14 +1167,18 @@ private suspend fun AwaitPointerEventScope.dragSelect(
             haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
         }
     }
-    select(anchor)
     var pointer = down.position
+    val slop = viewConfiguration.touchSlop
     val zone = 72.dp.toPx()
     val maxStep = 22.dp.toPx()
+    val longPress = viewConfiguration.longPressTimeoutMillis
+    val peekAt = down.uptimeMillis + longPress + PeekExtraMillis
+    var now = down.uptimeMillis + longPress
     val autoScroll = scope.launch {
         while (isActive) {
             val height = grid.layoutInfo.viewportSize.height.toFloat()
             val step = when {
+                !started -> 0f
                 pointer.y < zone -> -maxStep * (1f - pointer.y / zone).coerceIn(0f, 1f)
                 pointer.y > height - zone -> maxStep * (1f - (height - pointer.y) / zone).coerceIn(0f, 1f)
                 else -> 0f
@@ -1132,12 +1192,32 @@ private suspend fun AwaitPointerEventScope.dragSelect(
     }
     try {
         while (true) {
-            val event = awaitPointerEvent(PointerEventPass.Initial)
+            val event = if (started) {
+                awaitPointerEvent(PointerEventPass.Initial)
+            } else {
+                withTimeoutOrNull((peekAt - now).coerceAtLeast(1L)) { awaitPointerEvent(PointerEventPass.Initial) }
+            }
+            if (event == null) {
+                // Held still long enough: this is a peek, not a selection.
+                haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+                tiles().firstOrNull { it.key == anchorKey }?.let(onPeek)
+                while (true) {
+                    val rest = awaitPointerEvent(PointerEventPass.Initial)
+                    rest.changes.forEach { it.consume() }
+                    if (rest.changes.none { it.pressed }) break
+                }
+                return
+            }
             val change = event.changes.firstOrNull { it.id == down.id } ?: break
             event.changes.forEach { it.consume() }
-            if (!change.pressed) break
+            now = change.uptimeMillis
+            if (!change.pressed) {
+                start()
+                break
+            }
             pointer = change.position
-            track(pointer)
+            if (!started && (pointer - down.position).getDistance() > slop) start()
+            if (started) track(pointer)
         }
     } finally {
         autoScroll.cancel()
@@ -1161,6 +1241,7 @@ internal fun MediaTile(
     onClick: () -> Unit,
     onLongPress: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    onPeek: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val appear = remember { Animatable(if (introDelay >= 0) 0f else 1f) }
@@ -1214,10 +1295,39 @@ internal fun MediaTile(
                         true
                     }
                 }
+                if (onPeek != null) {
+                    customActions = listOf(CustomAccessibilityAction("查看封面和信息") {
+                        onPeek()
+                        true
+                    })
+                }
             },
     ) {
+        // A video with covers is a small stack: the cover on top, two cards peeking out towards the top right.
+        val stacked = entry.video && entry.covers.isNotEmpty()
+        val inset = if (stacked) (corner * 0.6f).coerceIn(5.dp, 9.dp) else 0.dp
+        if (stacked) {
+            val edge = RoundedCornerShape(radius)
+            Box(
+                Modifier.fillMaxSize().padding(start = inset, bottom = inset)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                    }
+                    .clip(edge).background(colors.surfaceContainerHighest).border(1.dp, colors.outlineVariant, edge),
+            )
+            Box(
+                Modifier.fillMaxSize().padding(inset / 2)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                    }
+                    .clip(edge).background(colors.surfaceContainerHigh).border(1.dp, colors.outlineVariant, edge),
+            )
+        }
         Box(
             Modifier.fillMaxSize()
+                .padding(top = inset, end = inset)
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
@@ -1240,6 +1350,24 @@ internal fun MediaTile(
         ) {
             if (entry.audio) AudioTile(entry, model) else Thumbnail(entry, model)
             if (entry.video) VideoBadge(entry.duration)
+            if (stacked || entry.link != null) {
+                Row(
+                    Modifier.align(Alignment.BottomStart).padding(start = 5.dp, bottom = 5.dp)
+                        .background(Color.Black.copy(alpha = 0.38f), CircleShape)
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    if (stacked) {
+                        Mark(Glyph.Stack, Color.White, 11.dp, "${entry.covers.size} 张封面")
+                        Text(
+                            "${entry.covers.size}", color = Color.White,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        )
+                    }
+                    if (entry.link != null) Mark(Glyph.Link, Color.White, 11.dp, "有链接")
+                }
+            }
             androidx.compose.animation.AnimatedVisibility(
                 visible = entry.marked,
                 modifier = Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = if (nowPlaying) 34.dp else 6.dp),
@@ -1274,13 +1402,15 @@ internal fun MediaTile(
 }
 
 @Composable
-private fun Thumbnail(entry: MediaEntry, model: LibraryViewModel) {
+private fun Thumbnail(entry: MediaEntry, model: LibraryViewModel) = key(entry.id, entry.cover) {
     val colors = MaterialTheme.colorScheme
-    val cached = remember(entry.id) { model.cachedThumbnail(entry) }
-    val bitmap by produceState<Bitmap?>(cached, entry.id) {
-        if (value == null && entry.thumbnail) value = model.thumbnail(entry)
+    val cached = remember(entry.id, entry.cover) { model.cachedThumbnail(entry) }
+    val bitmap by produceState<Bitmap?>(cached, entry.id, entry.cover) {
+        if (value == null && entry.previewable) value = model.thumbnail(entry)
     }
-    val reveal = remember(entry.id) { Animatable(if (cached != null) 1f else 0f) }
+    val reveal = remember(entry.id, entry.cover) { Animatable(if (cached != null) 1f else 0f) }
+    // A stacked video opens on its own frame, not the cover: have that ready before the viewer asks for it.
+    LaunchedEffect(entry.id, entry.cover) { if (entry.video && entry.cover != null) model.frame(entry) }
     LaunchedEffect(bitmap) { if (bitmap != null) reveal.animateTo(1f, tween(260)) }
     val image = bitmap
     if (image != null) {
@@ -1290,7 +1420,7 @@ private fun Thumbnail(entry: MediaEntry, model: LibraryViewModel) {
             Modifier.fillMaxSize().graphicsLayer { alpha = reveal.value },
             contentScale = ContentScale.Crop,
         )
-    } else if (!entry.thumbnail) {
+    } else if (!entry.previewable) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Mark(if (entry.video) Glyph.Video else Glyph.Image, colors.onSurfaceVariant.copy(alpha = 0.6f), 26.dp)
         }

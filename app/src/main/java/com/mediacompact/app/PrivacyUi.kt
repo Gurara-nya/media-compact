@@ -78,6 +78,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -119,6 +120,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -672,6 +674,67 @@ internal fun ChangePinDialog(onDismiss: () -> Unit, onConfirm: (CharArray, CharA
             }) { Text("保存") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        shape = RoundedCornerShape(30.dp),
+        containerColor = colors.surfaceContainerHigh,
+    )
+}
+
+/**
+ * After a restore: the backup carried an unlock PIN set on the other phone. Typing it once switches to it;
+ * skipping keeps the current PIN, so nobody ends up locked out by a PIN they do not know.
+ */
+@Composable
+internal fun RestorePinDialog(length: Int, onConfirm: suspend (CharArray) -> Boolean, onSkip: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
+    var pin by remember { mutableStateOf("") }
+    var checking by remember { mutableStateOf(false) }
+    var wrong by remember { mutableStateOf(false) }
+    fun confirm() {
+        if (pin.length != length || checking) return
+        checking = true
+        val typed = pin.toCharArray()
+        scope.launch {
+            val adopted = onConfirm(typed)
+            checking = false
+            if (!adopted) {
+                wrong = true
+                pin = ""
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { },
+        icon = { GlyphBadge(Glyph.Lock, colors.primary, size = 52.dp, iconSize = 26.dp) },
+        title = { Text("启用备份里的解锁密码？") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "这个备份带有你设置过的 $length 位解锁密码。输入一次就会启用；跳过则继续使用现在的密码。",
+                    color = colors.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = pin,
+                    onValueChange = { value ->
+                        pin = value.filter(Char::isDigit).take(length)
+                        wrong = false
+                    },
+                    label = { Text("备份时的解锁密码") },
+                    singleLine = true,
+                    isError = wrong,
+                    supportingText = if (wrong) {{ Text("密码不正确") }} else null,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { confirm() }),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = pin.length == length && !checking, onClick = ::confirm) { Text(if (checking) "正在核对" else "启用") }
+        },
+        dismissButton = { TextButton(onClick = onSkip, enabled = !checking) { Text("跳过") } },
         shape = RoundedCornerShape(30.dp),
         containerColor = colors.surfaceContainerHigh,
     )

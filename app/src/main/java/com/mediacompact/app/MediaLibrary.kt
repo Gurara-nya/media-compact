@@ -60,10 +60,20 @@ internal data class MediaEntry(
     val album: String? = null,
     /** Content URI of a file opened straight from the device; null for everything in the vault. */
     val source: String? = null,
+    /** Web or Telegram address the user attached, e.g. where the file was downloaded from. */
+    val link: String? = null,
+    /** Pictures bound to this video as its covers, first one on top; they are shown stacked with the video. */
+    val covers: List<String> = emptyList(),
 ) {
     val video get() = mime.startsWith("video/")
     val audio get() = mime.startsWith("audio/")
     val local get() = source != null
+
+    /** The picture shown for a stacked video: its first cover. */
+    val cover: String? get() = covers.firstOrNull()
+
+    /** Whether there is any picture to show in a tile: a stored thumbnail or a cover. */
+    val previewable: Boolean get() = thumbnail || covers.isNotEmpty()
 
     /** Track title from the file's tags, or the file name without its extension. */
     val displayTitle: String
@@ -73,7 +83,7 @@ internal data class MediaEntry(
 /** Facts read from the encrypted original on demand for the details sheet. */
 internal data class MediaDetails(val width: Int? = null, val height: Int? = null, val bitrate: Int? = null)
 
-private const val COLUMNS = "id, name, mime, bytes, duration, thumbnail, marked, imported, title, artist, album"
+private const val COLUMNS = "id, name, mime, bytes, duration, thumbnail, marked, imported, title, artist, album, link"
 
 internal data class MediaPage(val entries: List<MediaEntry>, val total: Int, val bytes: Long)
 
@@ -138,7 +148,8 @@ internal class MediaLibrary(private val context: Context) {
         sort: MediaSort = MediaSort.Newest,
     ): MediaPage {
         val db = database.readableDatabase
-        val conditions = mutableListOf("state = 'ready'")
+        // Pictures bound as covers are shown in their video's stack, not as tiles of their own.
+        val conditions = mutableListOf("state = 'ready'", "NOT EXISTS (SELECT 1 FROM media_covers WHERE image_id = media.id)")
         val args = mutableListOf<String>()
         filter.mime?.let {
             conditions += "mime LIKE ?"
@@ -152,7 +163,8 @@ internal class MediaLibrary(private val context: Context) {
         val term = query.trim()
         if (term.isNotEmpty()) {
             val key = tagKey(term)
-            val nameFilter = "name LIKE ? ESCAPE '\\'"
+            val nameFilter = "(name LIKE ? ESCAPE '\\' OR link LIKE ? ESCAPE '\\')"
+            args += likePattern(term)
             args += likePattern(term)
             conditions += if (key.isEmpty()) nameFilter else {
                 args += likePattern(key)
@@ -197,7 +209,178 @@ internal class MediaLibrary(private val context: Context) {
                 }
             }
         }
-        return entries.map { entry -> entry.copy(tags = metadata[entry.id].orEmpty()) }
+        val covers = mutableMapOf<String, MutableList<String>>()
+        entries.filter { it.video }.chunked(500).forEach { group ->
+            val ids = group.map { it.id }.toTypedArray()
+            val placeholders = ids.joinToString(", ") { "?" }
+            db.rawQuery(
+                "SELECT video_id, image_id FROM media_covers JOIN media ON media.id = media_covers.image_id " +
+                    "WHERE media.state = 'ready' AND video_id IN ($placeholders) ORDER BY video_id, position, image_id",
+                ids,
+            ).use { cursor ->
+                while (cursor.moveToNext()) covers.getOrPut(cursor.getString(0)) { mutableListOf() }.add(cursor.getString(1))
+            }
+        }
+        return entries.map { entry -> entry.copy(tags = metadata[entry.id].orEmpty(), covers = covers[entry.id].orEmpty()) }
+    }
+
+    /** Attaches a web or Telegram address to an item, or removes it with null. */
+    fun setLink(id: String, link: String?) {
+        database.writableDatabase.update("media", ContentValues().apply { put("link", link) }, "id = ?", arrayOf(id))
+    }
+
+    /**
+     * Binds [images] to [video] as covers, after the covers it already has. A picture can belong to one video
+     * only, so binding it here takes it away from any other.
+     */
+    fun addCovers(video: String, images: List<String>) {
+        val db = database.writableDatabase
+        db.beginTransaction()
+        try {
+            var position = db.rawQuery("SELECT COALESCE(MAX(position), -1) FROM media_covers WHERE video_id = ?", arrayOf(video))
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 }
+            images.distinct().filter { it != video }.forEach { image ->
+                db.delete("media_covers", "image_id = ?", arrayOf(image))
+                db.insertOrThrow("media_covers", null, ContentValues().apply {
+                    put("video_id", video)
+                    put("image_id", image)
+                    put("position", ++position)
+                })
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /** Releases a cover; the picture goes back to being an ordinary item of the library. */
+    fun removeCover(video: String, image: String) {
+        database.writableDatabase.delete("media_covers", "video_id = ? AND image_id = ?", arrayOf(video, image))
+    }
+
+    /** Puts one cover on top of its video's stack. */
+    fun promoteCover(video: String, image: String) {
+        database.writableDatabase.execSQL(
+            "UPDATE media_covers SET position = (SELECT COALESCE(MIN(position), 0) - 1 FROM media_covers WHERE video_id = ?) " +
+                "WHERE video_id = ? AND image_id = ?",
+            arrayOf(video, video, image),
+        )
+    }
+
+    /** The stored thumbnail of an item known only by id, such as a cover of a stacked video. */
+    private fun storedThumbnail(id: String): Bitmap? {
+        memoryThumbnails.get(id)?.let { return it }
+        val file = thumbnailFile(id)
+        if (!file.exists()) return null
+        val image = crypto.input(file, id, thumbnail = true).use { BitmapFactory.decodeStream(it) }
+        if (image != null) memoryThumbnails.put(id, image)
+        return image
+    }
+
+    /**
+     * Groups of items with identical content: the same size and the same SHA-256. Hashes missing from items
+     * imported before hashes were kept are computed now (only for items that share their size with another one)
+     * and stored for next time. [progress] reports hashed / to hash.
+     */
+    suspend fun duplicates(progress: (Int, Int) -> Unit): List<List<MediaEntry>> {
+        val db = database.writableDatabase
+        data class Candidate(val id: String, val bytes: Long, val hash: String?)
+        val candidates = db.rawQuery(
+            "SELECT id, bytes, sha256 FROM media WHERE state = 'ready' AND bytes > 0 AND bytes IN " +
+                "(SELECT bytes FROM media WHERE state = 'ready' AND bytes > 0 GROUP BY bytes HAVING COUNT(*) > 1)",
+            null,
+        ).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(Candidate(cursor.getString(0), cursor.getLong(1), cursor.getString(2))) }
+        }
+        val hashes = HashMap<String, String>()
+        candidates.forEach { candidate -> candidate.hash?.let { hashes[candidate.id] = it } }
+        val missing = candidates.filter { it.hash == null }
+        progress(0, missing.size)
+        missing.forEachIndexed { index, candidate ->
+            currentCoroutineContext().ensureActive()
+            val hex = try {
+                digest(crypto.input(original(candidate.id), candidate.id), candidate.bytes).toHex()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            }
+            if (hex != null) {
+                hashes[candidate.id] = hex
+                db.update("media", ContentValues().apply { put("sha256", hex) }, "id = ?", arrayOf(candidate.id))
+            }
+            progress(index + 1, missing.size)
+        }
+        val groups = candidates.filter { it.id in hashes }
+            .groupBy { it.bytes to hashes.getValue(it.id) }
+            .values.filter { it.size > 1 }
+        val byId = entries(groups.flatten().map { it.id }).associateBy { it.id }
+        return groups.map { group -> group.mapNotNull { byId[it.id] }.sortedWith(compareBy({ it.imported }, { it.id })) }
+            .filter { it.size > 1 }
+            .sortedByDescending { group -> group.first().bytes * (group.size - 1) }
+    }
+
+    /**
+     * Before duplicates are deleted, carries what the user added to them over to the copy that stays: favourite,
+     * tags, link, time markers and cover bindings. Returns the ids among [drop] that really are copies of [keep]
+     * (same size and hash, both still in the library); only those may be deleted. Nothing is merged when [keep]
+     * itself is gone, so a stale list can never remove the last copy.
+     */
+    fun mergeInto(keep: String, drop: List<String>): List<String> {
+        if (drop.isEmpty()) return emptyList()
+        val db = database.writableDatabase
+        db.beginTransaction()
+        try {
+            val original = db.rawQuery("SELECT bytes, sha256 FROM media WHERE id = ? AND state = 'ready'", arrayOf(keep))
+                .use { if (it.moveToFirst() && !it.isNull(1)) it.getLong(0) to it.getString(1) else null }
+                ?: return emptyList()
+            val copies = drop.distinct().filter { id ->
+                id != keep && db.rawQuery(
+                    "SELECT 1 FROM media WHERE id = ? AND state = 'ready' AND bytes = ? AND sha256 = ?",
+                    arrayOf(id, original.first.toString(), original.second),
+                ).use { it.moveToFirst() }
+            }
+            if (copies.isEmpty()) return emptyList()
+            val placeholders = copies.joinToString(", ") { "?" }
+            val dropped = copies.toTypedArray()
+            val favourite = db.rawQuery("SELECT 1 FROM media WHERE marked = 1 AND id IN ($placeholders) LIMIT 1", dropped)
+                .use { it.moveToFirst() }
+            if (favourite) db.update("media", ContentValues().apply { put("marked", 1) }, "id = ?", arrayOf(keep))
+            db.execSQL(
+                "UPDATE media SET link = (SELECT link FROM media WHERE id IN ($placeholders) AND link IS NOT NULL LIMIT 1) " +
+                    "WHERE id = ? AND link IS NULL",
+                arrayOf<Any>(*dropped, keep),
+            )
+            db.execSQL(
+                "INSERT OR IGNORE INTO media_tags (media_id, tag_key, label) SELECT ?, tag_key, label FROM media_tags " +
+                    "WHERE media_id IN ($placeholders)",
+                arrayOf<Any>(keep, *dropped),
+            )
+            // Time markers the kept copy does not have yet move over; identical ones are not doubled.
+            val markers = HashSet<Pair<Long, String>>()
+            db.rawQuery("SELECT time_ms, label FROM video_markers WHERE media_id = ?", arrayOf(keep)).use {
+                while (it.moveToNext()) markers += it.getLong(0) to it.getString(1)
+            }
+            db.rawQuery("SELECT id, time_ms, label FROM video_markers WHERE media_id IN ($placeholders) ORDER BY time_ms, id", dropped).use {
+                while (it.moveToNext()) {
+                    if (markers.add(it.getLong(1) to it.getString(2))) {
+                        db.update("video_markers", ContentValues().apply { put("media_id", keep) }, "id = ?", arrayOf(it.getString(0)))
+                    }
+                }
+            }
+            // Covers of a removed copy of a video join the kept video's stack, after its own covers.
+            val after = db.rawQuery("SELECT COALESCE(MAX(position), -1) + 1 FROM media_covers WHERE video_id = ?", arrayOf(keep))
+                .use { if (it.moveToFirst()) it.getInt(0) else 0 }
+            db.execSQL(
+                "UPDATE OR IGNORE media_covers SET video_id = ?, position = position + ? WHERE video_id IN ($placeholders)",
+                arrayOf<Any>(keep, after, *dropped),
+            )
+            db.execSQL("UPDATE OR IGNORE media_covers SET image_id = ? WHERE image_id IN ($placeholders)", arrayOf<Any>(keep, *dropped))
+            db.setTransactionSuccessful()
+            return copies
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun updateLabels(id: String, marked: Boolean? = null, tags: List<MediaTag>? = null): MediaEntry {
@@ -381,6 +564,7 @@ internal class MediaLibrary(private val context: Context) {
         try {
             val job = currentCoroutineContext()
             var size = 0L
+            val hash = MessageDigest.getInstance("SHA-256")
             crypto.write(originalPart(id), id) { output ->
                 val buffer = ByteArray(256 * 1024)
                 while (true) {
@@ -388,6 +572,7 @@ internal class MediaLibrary(private val context: Context) {
                     val length = input.read(buffer)
                     if (length == -1) break
                     output.write(buffer, 0, length)
+                    hash.update(buffer, 0, length)
                     size += length
                 }
             }
@@ -406,6 +591,7 @@ internal class MediaLibrary(private val context: Context) {
                 put("album", preview.album)
                 put("source_uri", sourceUri?.toString())
                 put("source_pending", if (sourceUri == null) 0 else 1)
+                put("sha256", hash.digest().toHex())
             }, "id = ?", arrayOf(id))
             return id
         } catch (error: Exception) {
@@ -436,30 +622,52 @@ internal class MediaLibrary(private val context: Context) {
         }
     }
 
-    suspend fun backup(uri: Uri, password: CharArray) {
+    /**
+     * Writes every item, including pictures stacked as covers (which the grid hides), with favourite, tags, time
+     * markers, link and cover bindings, plus the app [settings].
+     */
+    suspend fun backup(uri: Uri, password: CharArray, settings: Map<String, String>) {
         val destination = resolver.openOutputStream(uri, "wt") ?: throw IOException("Unable to open backup target")
         destination.use { output ->
-            val media = page(MediaFilter.All, "", 0, Int.MAX_VALUE, count = false).entries
-            VaultBackup.write(output, password, media, { if (it.video) videoMarkers(it.id) else emptyList() }) {
+            val db = database.readableDatabase
+            val media = withTags(
+                db,
+                db.rawQuery("SELECT $COLUMNS FROM media WHERE state = 'ready' ORDER BY imported, id", null)
+                    .use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.entry()) } },
+            )
+            VaultBackup.write(output, password, settings, media, { if (it.video) videoMarkers(it.id) else emptyList() }) {
                 crypto.input(original(it.id), it.id)
             }
         }
     }
 
-    suspend fun restore(uri: Uri, password: CharArray): Int {
+    /** What a restore added: how many items, and the settings the backup carried (empty for older backups). */
+    data class Restored(val count: Int, val settings: Map<String, String>)
+
+    suspend fun restore(uri: Uri, password: CharArray): Restored {
         val input = resolver.openInputStream(uri) ?: throw IOException("Unable to open backup")
         val staged = mutableListOf<String>()
+        // Covers point at items by their id in the backed-up library; ids are new here, so bind once all are in.
+        val restoredIds = HashMap<String, String>()
+        val stacks = mutableListOf<Pair<String, List<String>>>()
+        var settings = emptyMap<String, String>()
         try {
             input.use { source ->
-                VaultBackup.read(source, password) { name, mime, annotations, payload ->
+                VaultBackup.read(source, password, onSettings = { settings = it }) { name, mime, annotations, payload ->
                     val id = stage(name, mime, payload, null)
                     staged += id
+                    annotations.key?.let { restoredIds[it] = id }
+                    if (annotations.covers.isNotEmpty()) stacks += id to annotations.covers
                     restoreAnnotations(id, annotations)
                 }
             }
             currentCoroutineContext().ensureActive()
+            stacks.forEach { (video, covers) ->
+                val images = covers.mapNotNull(restoredIds::get).filter { it != video }
+                if (images.isNotEmpty()) addCovers(video, images)
+            }
             publishStaged(staged)
-            return staged.size
+            return Restored(staged.size, settings)
         } catch (error: Exception) {
             discardStaged(staged)
             throw error
@@ -467,12 +675,13 @@ internal class MediaLibrary(private val context: Context) {
     }
 
     private fun restoreAnnotations(id: String, annotations: MediaAnnotations) {
-        if (!annotations.marked && annotations.tags.isEmpty() && annotations.markers.isEmpty()) return
+        if (!annotations.marked && annotations.tags.isEmpty() && annotations.markers.isEmpty() && annotations.link == null) return
         val db = database.writableDatabase
         db.beginTransaction()
         try {
             writeLabels(db, id, annotations.marked, annotations.tags)
             annotations.markers.forEach { insertMarker(db, id, it) }
+            annotations.link?.let { link -> db.update("media", ContentValues().apply { put("link", link) }, "id = ?", arrayOf(id)) }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -689,7 +898,11 @@ internal class MediaLibrary(private val context: Context) {
 
     fun cachedThumbnail(id: String): Bitmap? = memoryThumbnails.get(id)
 
-    fun thumbnail(entry: MediaEntry): Bitmap? {
+    /** The picture the grid shows for an item: a stacked video shows its top cover. */
+    fun thumbnail(entry: MediaEntry): Bitmap? = entry.cover?.let(::storedThumbnail) ?: frame(entry)
+
+    /** The item's own thumbnail (for a video, one of its frames), whatever covers it may have. */
+    fun frame(entry: MediaEntry): Bitmap? {
         if (!entry.thumbnail) return null
         memoryThumbnails.get(entry.id)?.let { return it }
         if (entry.local) return local.thumbnail(entry)?.also { memoryThumbnails.put(entry.id, it) }
@@ -823,6 +1036,7 @@ internal class MediaLibrary(private val context: Context) {
             title = column("title")?.let { getString(it) },
             artist = column("artist")?.let { getString(it) },
             album = column("album")?.let { getString(it) },
+            link = column("link")?.let { getString(it) },
         )
     }
 
@@ -857,7 +1071,7 @@ internal class MediaLibrary(private val context: Context) {
         override fun close() = input.close()
     }
 
-    private class Catalog(context: Context, file: File) : SQLiteOpenHelper(context, file.absolutePath, null, 5) {
+    private class Catalog(context: Context, file: File) : SQLiteOpenHelper(context, file.absolutePath, null, 6) {
         init { setWriteAheadLoggingEnabled(true) }
 
         override fun onConfigure(db: SQLiteDatabase) {
@@ -871,11 +1085,13 @@ internal class MediaLibrary(private val context: Context) {
                     imported INTEGER NOT NULL, state TEXT NOT NULL, bytes INTEGER NOT NULL DEFAULT 0,
                     duration INTEGER NOT NULL DEFAULT 0, thumbnail INTEGER NOT NULL DEFAULT 0,
                     source_uri TEXT, source_pending INTEGER NOT NULL DEFAULT 1, played_ms INTEGER NOT NULL DEFAULT 0,
-                    marked INTEGER NOT NULL DEFAULT 0, title TEXT, artist TEXT, album TEXT
+                    marked INTEGER NOT NULL DEFAULT 0, title TEXT, artist TEXT, album TEXT,
+                    link TEXT, sha256 TEXT
                 )""".trimIndent(),
             )
             db.execSQL("CREATE INDEX media_recent ON media(state, imported DESC, id DESC)")
             createAnnotationTables(db)
+            createCoverTable(db)
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -893,6 +1109,24 @@ internal class MediaLibrary(private val context: Context) {
                 db.execSQL("ALTER TABLE media ADD COLUMN artist TEXT")
                 db.execSQL("ALTER TABLE media ADD COLUMN album TEXT")
             }
+            if (oldVersion < 6) {
+                db.execSQL("ALTER TABLE media ADD COLUMN link TEXT")
+                db.execSQL("ALTER TABLE media ADD COLUMN sha256 TEXT")
+                createCoverTable(db)
+            }
+        }
+
+        /** Pictures bound to a video as its covers; each picture covers at most one video. */
+        private fun createCoverTable(db: SQLiteDatabase) {
+            db.execSQL(
+                """CREATE TABLE media_covers (
+                    video_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+                    image_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    PRIMARY KEY (video_id, image_id)
+                )""".trimIndent(),
+            )
+            db.execSQL("CREATE UNIQUE INDEX media_cover_image ON media_covers(image_id)")
         }
 
         private fun createAnnotationTables(db: SQLiteDatabase) {
@@ -996,3 +1230,5 @@ internal fun retrieverDetails(retriever: MediaMetadataRetriever): MediaDetails {
         bitrate = number(MediaMetadataRetriever.METADATA_KEY_BITRATE),
     )
 }
+
+private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }

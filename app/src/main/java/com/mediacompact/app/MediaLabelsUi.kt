@@ -76,6 +76,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
@@ -199,6 +200,7 @@ internal fun TagLine(tags: List<MediaTag>, color: Color, modifier: Modifier = Mo
 internal fun QuickTagBar(
     selected: List<MediaEntry>,
     catalog: List<MediaTag>,
+    onCovers: (() -> Unit)?,
     onFavorite: () -> Unit,
     onTag: (MediaTag) -> Unit,
     onNewTag: () -> Unit,
@@ -225,6 +227,9 @@ internal fun QuickTagBar(
                 contentPadding = PaddingValues(horizontal = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (onCovers != null) {
+                    item(key = "covers") { CoverChip(selected.size - 1, onCovers) }
+                }
                 item(key = "favorite") {
                     TagToggle("收藏", Glyph.Heart, favorites, accent = FavoriteRed, onClick = onFavorite)
                 }
@@ -327,6 +332,27 @@ internal fun TagToggle(
     }
 }
 
+/** Shown when one video and some pictures are selected: stacks the pictures onto the video as its covers. */
+@Composable
+private fun CoverChip(pictures: Int, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val haptics = LocalHapticFeedback.current
+    Row(
+        Modifier.clip(CircleShape)
+            .background(colors.tertiaryContainer)
+            .clickable(role = Role.Button, onClickLabel = "把所选图片设为视频封面") {
+                haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+                onClick()
+            }
+            .padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Mark(Glyph.Stack, colors.onTertiaryContainer, 16.dp)
+        Spacer(Modifier.width(6.dp))
+        Text("设为封面 · $pictures 张", color = colors.onTertiaryContainer, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
 @Composable
 private fun NewTagChip(onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
@@ -400,6 +426,7 @@ internal fun TagSheet(
     onFavorite: () -> Unit,
     onTag: (MediaTag) -> Unit,
     onCreate: (String) -> Boolean,
+    onLink: (String) -> Boolean,
     onDismiss: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -410,6 +437,12 @@ internal fun TagSheet(
     fun create() {
         if (typed != null && onCreate(input)) input = ""
     }
+    var linkInput by remember(entry.id, entry.link) { mutableStateOf(entry.link.orEmpty()) }
+    val linkValid = linkInput.isBlank() || normalizeLink(linkInput) != null
+    val linkChanged = linkInput.trim() != entry.link.orEmpty()
+    fun saveLink() {
+        if (linkValid && linkChanged) onLink(linkInput)
+    }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = colors.surfaceContainerLow) {
         Column(
@@ -418,7 +451,7 @@ internal fun TagSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Column {
-                Text("收藏与标签", style = MaterialTheme.typography.titleLarge)
+                Text("收藏、标签与链接", style = MaterialTheme.typography.titleLarge)
                 Text(
                     entry.name, Modifier.padding(top = 2.dp), color = colors.onSurfaceVariant,
                     style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -443,6 +476,25 @@ internal fun TagSheet(
                 trailingIcon = {
                     IconButton(onClick = ::create, enabled = typed != null) {
                         Mark(Glyph.Add, if (typed != null) colors.primary else colors.onSurfaceVariant, 20.dp, "添加标签")
+                    }
+                },
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = linkInput,
+                onValueChange = { linkInput = it.take(2_048) },
+                label = { Text("链接") },
+                placeholder = { Text("例如 Telegram 消息地址") },
+                leadingIcon = { Mark(Glyph.Link, colors.onSurfaceVariant, 18.dp) },
+                singleLine = true,
+                isError = !linkValid,
+                supportingText = if (!linkValid) {{ Text("请输入网址、tg: 或 magnet: 链接") }} else null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { saveLink() }),
+                trailingIcon = {
+                    IconButton(onClick = ::saveLink, enabled = linkValid && linkChanged) {
+                        Mark(Glyph.Check, if (linkValid && linkChanged) colors.primary else colors.onSurfaceVariant, 20.dp, "保存链接")
                     }
                 },
                 shape = RoundedCornerShape(16.dp),

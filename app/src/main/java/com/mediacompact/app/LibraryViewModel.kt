@@ -39,9 +39,55 @@ internal data class LibraryState(
     val message: String? = null,
     val batchMoveIds: List<String> = emptyList(),
     val opened: MediaEntry? = null,
-    /** Section the viewer was opened from when the library is grouped; it pages through that section only. */
+    /**
+     * Section the viewer was opened from when the library is grouped; it pages through that section only. It stays
+     * set while the viewer closes, so the closing page still flies back to the tile in that section.
+     */
     val openedSection: String? = null,
+    /** Bumped each time the viewer opens from closed; section membership is fixed per viewer session. */
+    val viewerSession: Int = 0,
 )
+
+/** Progress and result of the duplicate search. */
+internal sealed interface DuplicateScan {
+    data object Idle : DuplicateScan
+    data class Scanning(val done: Int, val total: Int) : DuplicateScan
+    data class Found(val groups: List<List<MediaEntry>>) : DuplicateScan
+    data object Failed : DuplicateScan
+}
+
+/**
+ * Turns what the user typed into a link that can be opened: web addresses (a missing `https://` is added),
+ * Telegram `tg:` links and magnet links. Null when it is none of those.
+ */
+internal fun normalizeLink(input: String): String? {
+    val text = input.trim()
+    if (text.isEmpty() || text.length > 2_048 || text.any { it.isWhitespace() || it.isISOControl() }) return null
+    val scheme = linkScheme(text)
+    val full = when {
+        scheme in LinkSchemes -> text
+        // No scheme ("t.me/…"), or a host with a port ("example.com:8080/…"): a web address.
+        scheme == null || text.substringAfter(':').firstOrNull()?.isDigit() == true -> "https://$text"
+        else -> return null
+    }
+    val uri = runCatching { Uri.parse(full).normalizeScheme() }.getOrNull() ?: return null
+    return when (uri.scheme) {
+        "http", "https" -> uri.toString().takeIf { !uri.host.isNullOrBlank() }
+        "tg", "magnet" -> uri.toString()
+        else -> null
+    }
+}
+
+private val LinkSchemes = setOf("http", "https", "tg", "magnet")
+
+/** The scheme of [text] as RFC 3986 defines it (a letter, then letters, digits, `+`, `-` or `.`), lower-cased. */
+private fun linkScheme(text: String): String? {
+    val colon = text.indexOf(':')
+    if (colon <= 0) return null
+    val candidate = text.substring(0, colon)
+    if (!candidate.first().isLetter() || candidate.any { !(it.isLetterOrDigit() || it == '+' || it == '-' || it == '.') }) return null
+    return candidate.lowercase(java.util.Locale.ROOT)
+}
 
 /** Files opened from the device while locked: kept in memory only, never added to the vault. */
 internal data class LocalState(
@@ -73,6 +119,8 @@ internal data class SettingsState(
     val unrestricted: Boolean = false,
     /** Keep videos muted, with a warning, while no headphones are connected. */
     val muteWithoutHeadphones: Boolean = false,
+    /** Length of the unlock PIN a restored backup carried, while it waits for the user to confirm it. */
+    val backupPin: Int? = null,
 )
 
 internal class LibraryViewModel(application: Application) : AndroidViewModel(application) {
@@ -120,6 +168,12 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     private var pendingBackupPassword: CharArray? = null
     private var localJob: Job? = null
     private val labelEdits = Mutex()
+    private val mutableDuplicates = MutableStateFlow<DuplicateScan>(DuplicateScan.Idle)
+    val duplicates = mutableDuplicates.asStateFlow()
+    private var duplicateJob: Job? = null
+    @Volatile private var duplicateRun = 0
+    private var pendingPin: String? = null
+    private var pendingView: Map<String, String>? = null
 
     init {
         refresh()
@@ -261,8 +315,26 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    fun open(entry: MediaEntry?, section: String? = state.value.openedSection) =
-        mutableState.update { it.copy(opened = entry, openedSection = if (entry == null) null else section) }
+    fun open(entry: MediaEntry?, section: String? = state.value.openedSection) {
+        mutableState.update {
+            when {
+                entry == null -> it.copy(opened = null)
+                it.opened == null -> it.copy(opened = entry, openedSection = section, viewerSession = it.viewerSession + 1)
+                else -> it.copy(opened = entry, openedSection = section)
+            }
+        }
+        // Layout settings restored while the viewer was open apply once its closing animation is over.
+        if (entry == null && pendingView != null) {
+            viewModelScope.launch {
+                delay(VIEWER_CLOSE_MS)
+                if (state.value.opened == null) pendingView?.let { values ->
+                    pendingView = null
+                    applyViewSettings(values)
+                    refresh()
+                }
+            }
+        }
+    }
 
     fun toggleMarked(entry: MediaEntry) = toggleMarked(listOf(entry))
 
@@ -330,6 +402,154 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
                 }
             }
             refresh(keepLoaded = true)
+        }
+    }
+
+    /** Saves [input] as the item's link, or removes the link when blank; false when it is not a usable address. */
+    fun setLink(entry: MediaEntry, input: String): Boolean {
+        val link = if (input.isBlank()) null else normalizeLink(input) ?: return false
+        viewModelScope.launch {
+            labelEdits.withLock {
+                try {
+                    val edited = withContext(Dispatchers.IO) {
+                        library.setLink(entry.id, link)
+                        library.entries(listOf(entry.id))
+                    }
+                    replaceEdited(edited)
+                    notify(if (link == null) "已移除链接" else "链接已保存")
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    notify("无法保存链接")
+                }
+            }
+        }
+        return true
+    }
+
+    /** Stacks [images] onto [video] as its covers; they leave the grid and show up in the video's stack. */
+    fun bindCovers(video: MediaEntry, images: List<MediaEntry>) = editCovers(
+        if (images.size == 1) "已设为视频封面" else "已把 ${images.size} 张图片设为视频封面",
+    ) { library.addCovers(video.id, images.map { it.id }); listOf(video.id) }
+
+    /** Takes one picture off a video's stack; it returns to the grid as an ordinary picture. */
+    fun removeCover(video: MediaEntry, image: String) =
+        editCovers("已取消这张封面，图片回到媒体库") { library.removeCover(video.id, image); listOf(video.id) }
+
+    /** Puts one cover on top of the stack, so it becomes the picture shown for the video. */
+    fun promoteCover(video: MediaEntry, image: String) =
+        editCovers("已设为首张封面") { library.promoteCover(video.id, image); listOf(video.id) }
+
+    private fun editCovers(message: String, edit: () -> List<String>) {
+        viewModelScope.launch {
+            labelEdits.withLock {
+                try {
+                    val edited = withContext(Dispatchers.IO) { library.entries(edit()) }
+                    replaceEdited(edited)
+                    notify(message)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    notify("无法更新封面")
+                }
+            }
+            refresh(keepLoaded = true)
+        }
+    }
+
+    /** The covers of a stacked video, top one first. */
+    suspend fun coverEntries(video: MediaEntry): List<MediaEntry> = withContext(previewIo) {
+        val byId = runCatching { library.entries(video.covers) }.getOrDefault(emptyList()).associateBy { it.id }
+        video.covers.mapNotNull(byId::get)
+    }
+
+    /** Looks for items with identical content; hashes missing from older imports are computed on the way. */
+    fun scanDuplicates() {
+        duplicateJob?.cancel()
+        val run = ++duplicateRun
+        mutableDuplicates.value = DuplicateScan.Scanning(0, 0)
+        duplicateJob = viewModelScope.launch {
+            try {
+                val groups = withContext(Dispatchers.IO) {
+                    prepareCatalog()
+                    library.duplicates { done, total ->
+                        mutableDuplicates.update { if (run == duplicateRun) DuplicateScan.Scanning(done, total) else it }
+                    }
+                }
+                mutableDuplicates.update { if (run == duplicateRun) DuplicateScan.Found(groups) else it }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                mutableDuplicates.update { if (run == duplicateRun) DuplicateScan.Failed else it }
+            }
+        }
+    }
+
+    fun cancelDuplicateScan() {
+        duplicateRun++
+        duplicateJob?.cancel()
+        mutableDuplicates.value = DuplicateScan.Idle
+    }
+
+    /**
+     * Deletes the chosen copies of each group. Their favourite, tags, link, time markers and cover bindings are
+     * carried over to the copy that stays first; a group whose merge fails is left untouched.
+     */
+    fun removeDuplicates(plan: List<Pair<MediaEntry, List<MediaEntry>>>) {
+        val work = plan.filter { it.second.isNotEmpty() }
+        val total = work.sumOf { it.second.size }
+        if (total == 0) return
+        if (writeJob?.isActive == true) {
+            notify("文件操作完成后再删除")
+            return
+        }
+        pageJob?.cancel()
+        music.remove(work.flatMap { group -> group.second.map { it.id } }.toSet())
+        writeJob = viewModelScope.launch {
+            val removed = mutableSetOf<String>()
+            var freed = 0L
+            var step = 0
+            work.forEach { (keep, drops) ->
+                labelEdits.withLock {
+                    val copies = try {
+                        withContext(Dispatchers.IO) { library.mergeInto(keep.id, drops.map { it.id }) }.toSet()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        emptySet()
+                    }
+                    drops.forEach { entry ->
+                        step++
+                        mutableState.update { it.copy(busy = "正在删除重复文件 $step / $total", progress = (step - 1) / total.toFloat()) }
+                        if (entry.id in copies) {
+                            try {
+                                withContext(Dispatchers.IO) { library.delete(entry) }
+                                removed += entry.id
+                                freed += entry.bytes
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (_: Exception) {
+                                // Leave it; the next search will show it again.
+                            }
+                        }
+                    }
+                }
+            }
+            val failed = total - removed.size
+            val size = android.text.format.Formatter.formatShortFileSize(getApplication(), freed)
+            mutableState.update {
+                it.copy(
+                    busy = null, progress = null, batchMoveIds = emptyList(),
+                    message = if (failed == 0) "已删除 ${removed.size} 个重复文件，释放 $size" else "已删除 ${removed.size} 个，$failed 个未完成",
+                )
+            }
+            mutableDuplicates.update { scan ->
+                if (scan !is DuplicateScan.Found) scan else DuplicateScan.Found(
+                    scan.groups.mapNotNull { group -> group.filterNot { it.id in removed }.takeIf { it.size > 1 } },
+                )
+            }
+            refresh(keepLoaded = true)
+            refreshSettings()
         }
     }
 
@@ -886,18 +1106,23 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         writeJob = viewModelScope.launch {
             mutableState.update { it.copy(busy = if (restore) "正在恢复备份" else "正在加密备份") }
             val message = try {
-                withContext(Dispatchers.IO) {
+                val restored = withContext(Dispatchers.IO) {
                     prepareCatalog()
                     if (restore) {
-                        val count = library.restore(uri, password)
-                        "已从备份恢复 $count 项"
+                        library.restore(uri, password)
                     } else {
-                        library.backup(uri, password)
-                        val now = System.currentTimeMillis()
-                        preferences.edit().putLong("last_backup_at", now).apply()
-                        mutableSettings.update { it.copy(lastBackupAt = now) }
-                        "加密备份已保存"
+                        library.backup(uri, password, backupSettings())
+                        null
                     }
+                }
+                if (restored != null) {
+                    applyBackupSettings(restored.settings)
+                    if (restored.settings.isEmpty()) "已从备份恢复 ${restored.count} 项" else "已从备份恢复 ${restored.count} 项和设置"
+                } else {
+                    val now = System.currentTimeMillis()
+                    preferences.edit().putLong("last_backup_at", now).apply()
+                    mutableSettings.update { it.copy(lastBackupAt = now) }
+                    "加密备份已保存"
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -909,6 +1134,83 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
             mutableState.update { it.copy(busy = null, message = message) }
             if (restore) refresh()
             refreshSettings()
+        }
+    }
+
+    /** App settings that travel with a backup; the unlock PIN only when the user has set their own. */
+    private fun backupSettings(): Map<String, String> = buildMap {
+        val current = state.value
+        val options = settings.value
+        put("sort", current.sort.name)
+        put("grouped", current.grouped.toString())
+        put("collapsed_sections", current.collapsed.joinToString("\n"))
+        put("background_video", options.backgroundVideo.toString())
+        put("auto_pip", options.autoPip.toString())
+        put("mute_without_headphones", options.muteWithoutHeadphones.toString())
+        put("auto_lock", privacy.autoLock.toString())
+        privacy.exportPin()?.let { (hash, length) ->
+            put("pin", hash)
+            put("pin_length", length.toString())
+        }
+    }
+
+    /**
+     * Applies the settings a backup carried; unknown keys from newer versions are ignored. A PIN is never switched
+     * silently: while this phone still uses the default PIN, the backup's PIN waits until the user types it once.
+     */
+    private fun applyBackupSettings(values: Map<String, String>) {
+        if (values.isEmpty()) return
+        fun flag(key: String) = values[key]?.toBooleanStrictOrNull()
+        if (state.value.opened == null) applyViewSettings(values) else pendingView = values
+        flag("background_video")?.let(::setBackgroundVideo)
+        flag("auto_pip")?.let(::setAutoPip)
+        flag("mute_without_headphones")?.let(::setMuteWithoutHeadphones)
+        flag("auto_lock")?.let(::setAutoLock)
+        val pin = values["pin"]
+        val length = values["pin_length"]?.toIntOrNull()
+        if (pin != null && length != null && privacy.usingDefaultPin && privacy.validStoredPin(pin, length)) {
+            pendingPin = pin
+            mutableSettings.update { it.copy(backupPin = length) }
+        }
+    }
+
+    /** Checks [pin] against the restored backup's PIN and switches to it when it matches. Clears [pin]. */
+    suspend fun confirmBackupPin(pin: CharArray): Boolean {
+        val stored = pendingPin
+        val length = settings.value.backupPin
+        if (stored == null || length == null) {
+            pin.fill('\u0000')
+            return false
+        }
+        val adopted = withContext(Dispatchers.Default) { privacy.importPin(stored, length, pin) }
+        if (adopted) {
+            pendingPin = null
+            mutableSettings.update { it.copy(backupPin = null, pinLength = privacy.pinLength, defaultPin = false) }
+            notify("解锁密码已改为备份时的密码")
+        }
+        return adopted
+    }
+
+    fun skipBackupPin() {
+        pendingPin = null
+        mutableSettings.update { it.copy(backupPin = null) }
+    }
+
+    /** Sort order, sections and folded sections from a backup. */
+    private fun applyViewSettings(values: Map<String, String>) {
+        fun flag(key: String) = values[key]?.toBooleanStrictOrNull()
+        values["sort"]?.let { name -> MediaSort.entries.firstOrNull { it.name == name } }?.let { sort ->
+            preferences.edit().putString("sort", sort.name).apply()
+            mutableState.update { it.copy(sort = sort) }
+        }
+        flag("grouped")?.let { grouped ->
+            preferences.edit().putBoolean("grouped", grouped).apply()
+            mutableState.update { it.copy(grouped = grouped) }
+        }
+        values["collapsed_sections"]?.let { text ->
+            val collapsed = text.split('\n').filter { it.isNotBlank() }.toSet()
+            preferences.edit().putStringSet("collapsed_sections", collapsed).apply()
+            mutableState.update { it.copy(collapsed = collapsed) }
         }
     }
 
@@ -935,8 +1237,13 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
 
     suspend fun thumbnail(entry: MediaEntry): Bitmap? = loadBitmap { library.thumbnail(entry) }
 
-    /** Thumbnail already decoded in memory, so a tile or the viewer can draw it in the first frame. */
-    fun cachedThumbnail(entry: MediaEntry): Bitmap? = library.cachedThumbnail(entry.id)
+    /** Thumbnail already decoded in memory, so a tile can draw it in the first frame; a stack shows its top cover. */
+    fun cachedThumbnail(entry: MediaEntry): Bitmap? = library.cachedThumbnail(entry.cover ?: entry.id)
+
+    /** The item's own picture, a frame for videos even when they have covers; the viewer and player use it. */
+    suspend fun frame(entry: MediaEntry): Bitmap? = loadBitmap { library.frame(entry) }
+
+    fun cachedFrame(entry: MediaEntry): Bitmap? = library.cachedThumbnail(entry.id)
 
     suspend fun picture(entry: MediaEntry): Bitmap? = loadBitmap { library.image(entry, 2304) }
 
@@ -959,6 +1266,7 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         const val MAX_KEPT = 600
         const val MAX_QUEUE = 2_000
         const val MAX_GROUPED = 5_000
+        const val VIEWER_CLOSE_MS = 700L
         const val EXTERNAL_GRACE_MS = 60_000L
     }
 }

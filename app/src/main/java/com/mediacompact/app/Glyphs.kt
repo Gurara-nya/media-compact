@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -25,10 +26,11 @@ import kotlin.math.sin
 
 /** Hand-drawn line icons on a 24 unit grid, so the app needs no icon dependency. */
 internal enum class Glyph {
-    Add, Archive, Back, Backspace, Battery, Bookmark, BookmarkFilled, Check, ChevronDown, ChevronRight, Close, Display, Download,
+    Add, Archive, Back, Backspace, Battery, Bookmark, BookmarkFilled, Check, ChevronDown, ChevronRight, Close, Copy, Display,
+    Download,
     Edit, ExitFullscreen, Export, External, Eye, EyeOff, Flag, Folder, Forward, Fullscreen, Heart, HeartFilled, Image,
-    Info, ListBullets, Lock, Minus, Moon, More, Music, Muted, Next, Pause, Pip, Play, Previous, Refresh, Repeat, RepeatOne,
-    Restore, Rewind, Search, Sections, SelectAll, Settings, Shield, Shuffle, Sort, Sound, Sparkle, Speed, Storage, Tag,
+    Info, Link, ListBullets, Lock, Minus, Moon, More, Music, Muted, Next, Pause, Pip, Play, Previous, Refresh, Repeat, RepeatOne,
+    Restore, Rewind, Search, Sections, SelectAll, Settings, Shield, Shuffle, Sort, Sound, Sparkle, Speed, Stack, Storage, Tag,
     Trash, Unlock, Video,
 }
 
@@ -121,6 +123,26 @@ internal fun DrawScope.drawGlyph(glyph: Glyph, color: Color, weight: Float = 1.8
                 drawRoundRect(color, Offset(3f, 7f), Size(16f, 10f), CornerRadius(2.6f), style = stroke)
                 drawRoundRect(color, Offset(19.6f, 10.2f), Size(1.8f, 3.6f), CornerRadius(0.8f), style = Fill)
                 drawRoundRect(color, Offset(5.6f, 9.6f), Size(7.4f, 4.8f), CornerRadius(1.2f), style = Fill)
+            }
+            Glyph.Link -> rotate(-45f, Offset(12f, 12f)) {
+                drawRoundRect(color, Offset(2.6f, 8.8f), Size(10.6f, 6.4f), CornerRadius(3.2f), style = stroke)
+                drawRoundRect(color, Offset(10.8f, 8.8f), Size(10.6f, 6.4f), CornerRadius(3.2f), style = stroke)
+            }
+            Glyph.Stack -> {
+                outline {
+                    moveTo(7.6f, 6.2f); lineTo(7.6f, 5.8f); quadraticTo(7.6f, 3.6f, 9.8f, 3.6f); lineTo(18.2f, 3.6f)
+                    quadraticTo(20.4f, 3.6f, 20.4f, 5.8f); lineTo(20.4f, 14.2f); quadraticTo(20.4f, 16.4f, 18.2f, 16.4f); lineTo(17.8f, 16.4f)
+                }
+                drawRoundRect(color, Offset(3.6f, 7.6f), Size(12.8f, 12.8f), CornerRadius(2.6f), style = stroke)
+                solid { moveTo(6.6f, 17.6f); lineTo(9.4f, 13.6f); lineTo(11.4f, 16f); lineTo(12.6f, 14.8f); lineTo(14f, 17.6f); close() }
+            }
+            Glyph.Copy -> {
+                outline {
+                    moveTo(4f, 14.6f); lineTo(4f, 5.8f); quadraticTo(4f, 3.8f, 6f, 3.8f); lineTo(14.8f, 3.8f)
+                }
+                drawRoundRect(color, Offset(8f, 7.8f), Size(12f, 12.4f), CornerRadius(2.4f), style = stroke)
+                line(11.2f, 12.4f, 16.8f, 12.4f)
+                line(11.2f, 15.6f, 16.8f, 15.6f)
             }
             Glyph.Heart -> outline(heart)
             Glyph.HeartFilled -> solid(heart)

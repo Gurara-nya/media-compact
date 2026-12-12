@@ -11,6 +11,12 @@ internal data class MediaAnnotations(
     val marked: Boolean = false,
     val tags: List<MediaTag> = emptyList(),
     val markers: List<TimeMarker> = emptyList(),
+    /** The item's link, if it has one. */
+    val link: String? = null,
+    /** The item's id in the library it was backed up from, so cover bindings can be rebuilt on restore. */
+    val key: String? = null,
+    /** For a video: ids (as in [key]) of the pictures stacked on it as covers, top one first. */
+    val covers: List<String> = emptyList(),
 )
 
 internal fun tagKey(value: String): String =

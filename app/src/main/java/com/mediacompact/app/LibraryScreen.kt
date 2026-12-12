@@ -16,9 +16,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.SharedTransitionScope
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -68,6 +70,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
@@ -78,6 +81,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -97,15 +102,18 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 
 internal enum class Destination(val depth: Int) {
-    Gallery(0), Settings(1), Sources(2);
+    Gallery(0), Settings(1), Sources(2), Duplicates(2);
 
     val parent: Destination?
         get() = when (this) {
             Gallery -> null
             Settings -> Gallery
-            Sources -> Settings
+            Sources, Duplicates -> Settings
         }
 }
+
+/** A tile held long enough to open its peek, and where it sat on screen. */
+private data class PeekTarget(val entry: MediaEntry, val section: String?, val origin: Rect?)
 
 /** Lets gallery tiles and the viewer share element transitions without threading the scope through every call. */
 @OptIn(ExperimentalSharedTransitionApi::class)
@@ -190,6 +198,9 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
     var columns by rememberSaveable { mutableIntStateOf(0) }
     var changePin by remember { mutableStateOf(false) }
     var playerOpen by rememberSaveable { mutableStateOf(false) }
+    var peek by remember { mutableStateOf<PeekTarget?>(null) }
+    var linkFor by remember { mutableStateOf<String?>(null) }
+    val duplicates by model.duplicates.collectAsState()
     val grid = rememberLazyGridState()
     val galleryHeader = rememberTopAppBarState()
     val snackbar = remember { SnackbarHostState() }
@@ -239,8 +250,10 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
         }
     }
 
+    var messageOnTop by remember { mutableStateOf(false) }
     LaunchedEffect(state.message, state.batchMoveIds) {
         state.message?.let {
+            messageOnTop = model.state.value.opened != null
             val batch = state.batchMoveIds
             val result = snackbar.showSnackbar(
                 it, actionLabel = if (batch.isEmpty()) null else "移出这批",
@@ -266,9 +279,14 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
     // move the page away, never rebuild the grid. The back gesture shrinks the page into a card that follows it.
     val settingsLayer = rememberPageLayer(destination.depth >= Destination.Settings.depth)
     val sourcesLayer = rememberPageLayer(destination == Destination.Sources)
+    val duplicatesLayer = rememberPageLayer(destination == Destination.Duplicates)
     val backScope = rememberCoroutineScope()
     PredictiveBackHandler(enabled = destination != Destination.Gallery && state.opened == null && !playerOpen) { events ->
-        val layer = if (destination == Destination.Sources) sourcesLayer else settingsLayer
+        val layer = when (destination) {
+            Destination.Sources -> sourcesLayer
+            Destination.Duplicates -> duplicatesLayer
+            else -> settingsLayer
+        }
         try {
             events.collect { layer.drag(it) }
             destination.parent?.let { destination = it }
@@ -278,25 +296,39 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
         }
     }
 
+    fun openLink(link: String) {
+        val uri = Uri.parse(link)
+        val opened = listOf(
+            Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE),
+            Intent(Intent.ACTION_VIEW, uri),
+        ).any { intent -> runCatching { context.startActivity(intent) }.isSuccess }
+        if (!opened) model.notify("没有可以打开这个链接的应用")
+    }
+
     // A viewer opened from one section of the grouped library pages through that section only. The section's
     // members are fixed when the viewer opens, so tagging or un-hearting the open item does not push it out of
     // its own section (and the viewer on to the next item); deleted items still drop out.
-    val sectionIds = remember(state.opened == null, state.openedSection, state.grouped) {
+    val frozenSection = remember(state.viewerSession, state.openedSection, state.grouped) {
         val section = state.openedSection
-        if (state.opened == null || !state.grouped || section == null) {
+        if (!state.grouped || section == null) {
             null
         } else {
-            gallerySections(state).firstOrNull { it.key == section }?.items?.map { it.id }
+            val all = gallerySections(state)
+            all.indexOfFirst { it.key == section }.takeIf { it >= 0 }?.let { FrozenSection(all[it], it) }
         }
     }
-    val viewerItems = remember(state.items, sectionIds) {
-        if (sectionIds == null) {
+    val viewerItems = remember(state.items, frozenSection) {
+        if (frozenSection == null) {
             state.items
         } else {
             val byId = state.items.associateBy { it.id }
-            sectionIds.mapNotNull { byId[it] }
+            frozenSection.section.items.mapNotNull { byId[it.id] }
         }
     }
+    // Open or still closing: the grid keeps the viewer's section as it was until the page is back on its tile.
+    val viewerVisibility = remember { MutableTransitionState(state.opened != null) }
+    viewerVisibility.targetState = state.opened != null
+    val viewerActive = viewerVisibility.currentState || viewerVisibility.targetState
     // The label sheet belongs to the item it was opened for; moving on closes it for good.
     LaunchedEffect(state.opened?.id) { if (tagsFor != null && tagsFor != state.opened?.id) tagsFor = null }
 
@@ -308,9 +340,10 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                 val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
                 val miniVisible = track != null && !playerOpen && !viewerOpen && !typing && selection.isEmpty()
 
+                val peekBlur by animateDpAsState(if (peek != null) 14.dp else 0.dp, tween(260), label = "peekBlur")
                 Box(
-                    Modifier.fillMaxSize().pageBeneath(settingsLayer)
-                        .then(if (destination != Destination.Gallery) Modifier.clearAndSetSemantics { } else Modifier),
+                    Modifier.fillMaxSize().pageBeneath(settingsLayer).blur(peekBlur)
+                        .then(if (destination != Destination.Gallery || peek != null) Modifier.clearAndSetSemantics { } else Modifier),
                 ) {
                     Gallery(
                         state = state,
@@ -336,6 +369,8 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                             model.playAudio(entry, section)
                             playerOpen = true
                         },
+                        onPeek = { entry, section, origin -> peek = PeekTarget(entry, section, origin) },
+                        frozen = frozenSection?.takeIf { viewerActive },
                         playingId = track?.id,
                         playing = music.playing,
                         miniPlayer = track != null,
@@ -364,14 +399,15 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                 }
                 PageLayerHost(settingsLayer, destination.depth >= Destination.Settings.depth) {
                     Box(
-                        Modifier.fillMaxSize().pageBeneath(sourcesLayer)
-                            .then(if (destination == Destination.Sources) Modifier.clearAndSetSemantics { } else Modifier),
+                        Modifier.fillMaxSize().pageBeneath(sourcesLayer).pageBeneath(duplicatesLayer)
+                            .then(if (destination.depth > Destination.Settings.depth) Modifier.clearAndSetSemantics { } else Modifier),
                     ) {
                         SettingsScreen(
                             state = settings,
                             busy = state.busy,
                             onBack = { destination = Destination.Gallery },
                             onCleanup = { destination = Destination.Sources },
+                            onDuplicates = { destination = Destination.Duplicates },
                             onCreateBackup = { createBackup = true },
                             onRestoreBackup = {
                                 model.beginExternal()
@@ -420,9 +456,56 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                         onRefresh = { model.refreshSettings(includeSources = true) },
                     )
                 }
+                PageLayerHost(duplicatesLayer, destination == Destination.Duplicates) {
+                    DuplicatesScreen(
+                        scan = duplicates,
+                        busy = state.busy,
+                        thumbnail = model::frame,
+                        cachedThumbnail = model::cachedFrame,
+                        onBack = { destination = Destination.Settings },
+                        onScan = model::scanDuplicates,
+                        onCancel = model::cancelDuplicateScan,
+                        onRemove = model::removeDuplicates,
+                    )
+                }
+
+                // Peek of a tile held still: above the pages, below the viewer and player it can open.
+                peek?.let { target ->
+                    val live = state.items.firstOrNull { it.id == target.entry.id }
+                    val current = live ?: target.entry
+                    key(target.entry.id) {
+                        MediaPeek(
+                            entry = current,
+                            origin = target.origin,
+                            model = model,
+                            gone = live == null && !state.loading,
+                            onDismiss = { if (peek == target) peek = null },
+                            onOpen = { item ->
+                                // The viewer pages through a section that really holds the item: the one it was
+                                // peeked from if it is still there, else the first that has it.
+                                val sections = if (state.grouped) gallerySections(state) else emptyList()
+                                fun GallerySection.holds() = items.any { it.id == item.id }
+                                val section = sections.firstOrNull { it.key == target.section && it.holds() }
+                                    ?: sections.firstOrNull { it.key !in state.collapsed && it.holds() }
+                                    ?: sections.firstOrNull { it.holds() }
+                                if (item.audio) {
+                                    model.playAudio(item, section?.items)
+                                    playerOpen = true
+                                } else {
+                                    model.open(item, section?.key)
+                                }
+                            },
+                            onFavorite = { model.toggleMarked(current) },
+                            onEditLink = { linkFor = current.id },
+                            onOpenLink = ::openLink,
+                            onPromoteCover = { image -> model.promoteCover(current, image) },
+                            onRemoveCover = { image -> model.removeCover(current, image) },
+                        )
+                    }
+                }
 
                 AnimatedVisibility(
-                    visible = state.opened != null,
+                    visibleState = viewerVisibility,
                     enter = EnterTransition.None,
                     exit = ExitTransition.None,
                     label = "viewer",
@@ -470,21 +553,26 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                     track != null -> 80.dp
                     else -> 0.dp
                 }
+                // Like messages, the progress pill stays where it appeared, through its exit too.
+                val busyPlacement = remember { booleanArrayOf(false, false) }
+                if (state.busy != null && !busyPlacement[0]) busyPlacement[1] = state.opened != null
+                busyPlacement[0] = state.busy != null
+                val busyOnTop = busyPlacement[1]
                 BusyPill(
                     busy = state.busy,
                     progress = state.progress,
-                    modifier = Modifier.align(if (viewerOpen) Alignment.TopCenter else Alignment.BottomCenter)
+                    modifier = Modifier.align(if (busyOnTop) Alignment.TopCenter else Alignment.BottomCenter)
                         .windowInsetsPadding(WindowInsets.safeDrawing)
-                        .padding(top = if (viewerOpen) 64.dp else 0.dp, bottom = if (viewerOpen) 0.dp else 20.dp + miniLift),
+                        .padding(top = if (busyOnTop) 64.dp else 0.dp, bottom = if (busyOnTop) 0.dp else 20.dp + miniLift),
                 )
                 SnackbarHost(
                     hostState = snackbar,
-                    modifier = Modifier.align(if (viewerOpen) Alignment.TopCenter else Alignment.BottomCenter)
+                    modifier = Modifier.align(if (messageOnTop) Alignment.TopCenter else Alignment.BottomCenter)
                         .windowInsetsPadding(WindowInsets.safeDrawing)
                         .padding(
-                            top = if (viewerOpen) 64.dp else 0.dp,
+                            top = if (messageOnTop) 64.dp else 0.dp,
                             bottom = when {
-                                viewerOpen -> 0.dp
+                                messageOnTop -> 0.dp
                                 onGallery -> 88.dp + miniLift
                                 else -> 16.dp
                             },
@@ -492,6 +580,10 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                 ) { MessageSnackbar(it) }
             }
         }
+    }
+
+    settings.backupPin?.let { length ->
+        RestorePinDialog(length = length, onConfirm = model::confirmBackupPin, onSkip = model::skipBackupPin)
     }
 
     if (changePin) {
@@ -508,8 +600,18 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
             onFavorite = { model.toggleMarked(entry) },
             onTag = { tag -> model.toggleTag(listOf(entry), tag) },
             onCreate = { name -> model.createTag(listOf(entry), name) },
+            onLink = { link -> model.setLink(entry, link) },
             onDismiss = { tagsFor = null },
         )
+    }
+
+    linkFor?.let { id ->
+        val entry = state.items.firstOrNull { it.id == id } ?: state.opened?.takeIf { it.id == id }
+        if (entry == null) {
+            LaunchedEffect(id) { linkFor = null }
+        } else {
+            LinkDialog(entry.link, onDismiss = { linkFor = null }, onSave = { model.setLink(entry, it) })
+        }
     }
 
     pendingDelete?.let { entries ->
@@ -517,7 +619,8 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
         ConfirmDialog(
             glyph = Glyph.Trash,
             title = if (single != null) "从媒体库删除？" else "从媒体库删除 ${entries.size} 项？",
-            text = "库内的加密副本会被删除，此操作无法撤销。",
+            text = "库内的加密副本会被删除，此操作无法撤销。" +
+                if (entries.any { it.covers.isNotEmpty() }) "视频绑定的封面图片会保留为普通图片。" else "",
             confirm = "删除",
             destructive = true,
             confirmEnabled = state.busy == null,
@@ -682,7 +785,11 @@ private fun BackupPasswordDialog(restore: Boolean, onDismiss: () -> Unit, onConf
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(
-                    if (restore) "恢复会把备份里的媒体添加到当前库。" else "请牢记备份密码，换机恢复时需要它。",
+                    if (restore) {
+                        "备份里的媒体会连同收藏、标签、封面和链接添加到当前库，设置也会恢复为备份时的样子。"
+                    } else {
+                        "备份包含收藏、标签、封面、链接和设置。请牢记备份密码，换机恢复时需要它。"
+                    },
                     color = colors.onSurfaceVariant,
                 )
                 OutlinedTextField(

@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.triStateToggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -65,9 +66,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -106,7 +111,42 @@ internal fun LabelFilters(
         selectedContainerColor = colors.secondaryContainer,
         selectedLabelColor = colors.onSecondaryContainer,
     )
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+    val scrollState = rememberScrollState()
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .drawWithContent {
+                drawContent()
+                val fadePx = 20.dp.toPx()
+                if (scrollState.canScrollBackward && size.width > fadePx * 2f) {
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Color.Transparent, Color.Black),
+                            startX = 0f,
+                            endX = fadePx,
+                        ),
+                        size = androidx.compose.ui.geometry.Size(fadePx, size.height),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+                if (scrollState.canScrollForward && size.width > fadePx * 2f) {
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Color.Black, Color.Transparent),
+                            startX = size.width - fadePx,
+                            endX = size.width,
+                        ),
+                        topLeft = androidx.compose.ui.geometry.Offset(size.width - fadePx, 0f),
+                        size = androidx.compose.ui.geometry.Size(fadePx, size.height),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+            }
+            .horizontalScroll(scrollState),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         FilterChip(
             selected = state.grouped,
             onClick = {
@@ -119,9 +159,10 @@ internal fun LabelFilters(
             },
             shape = CircleShape,
             colors = chipColors,
-            modifier = Modifier.semantics { stateDescription = if (state.grouped) "按标签分区" else "不分区" },
+            modifier = Modifier.elasticPress(maxScale = 1.05f, pull = 2.dp)
+                .semantics { stateDescription = if (state.grouped) "按标签分区" else "不分区" },
         )
-        Box(Modifier.weight(1f, fill = false)) {
+        Box {
             val tagged = state.selectedTag != null
             FilterChip(
                 selected = tagged,
@@ -134,53 +175,80 @@ internal fun LabelFilters(
                 trailingIcon = { Mark(Glyph.ChevronDown, if (tagged) colors.onSecondaryContainer else colors.onSurfaceVariant, 16.dp) },
                 shape = CircleShape,
                 colors = chipColors,
+                modifier = Modifier.elasticPress(enabled = state.catalogTags.isNotEmpty(), maxScale = 1.05f, pull = 2.dp),
             )
-            DropdownMenu(
-                tagsOpen, { tagsOpen = false },
-                modifier = Modifier.heightIn(max = 380.dp),
-                shape = RoundedCornerShape(18.dp),
-                containerColor = colors.surfaceContainerHigh,
-            ) {
-                DropdownMenuItem(text = { Text("全部标签") }, onClick = {
-                    tagsOpen = false
-                    model.filterTag(null)
-                })
+            val entries = buildList {
+                add(
+                    PopupEntry.Item(
+                        label = "全部标签",
+                        glyph = Glyph.Tag,
+                        selected = state.selectedTag == null,
+                        onClick = { model.filterTag(null) },
+                    ),
+                )
                 state.catalogTags.forEach { tag ->
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                tag.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                color = if (tag.key == state.selectedTag?.key) colors.primary else colors.onSurface,
-                            )
-                        },
-                        leadingIcon = { Mark(Glyph.Tag, colors.onSurfaceVariant, 18.dp) },
-                        onClick = {
-                            tagsOpen = false
-                            model.filterTag(tag)
-                        },
+                    add(
+                        PopupEntry.Item(
+                            label = tag.name,
+                            glyph = Glyph.Tag,
+                            selected = tag.key == state.selectedTag?.key,
+                            onClick = { model.filterTag(tag) },
+                        ),
                     )
                 }
                 state.selectedTag?.let { tag ->
-                    HorizontalDivider(Modifier.padding(vertical = 4.dp), color = colors.outlineVariant)
-                    DropdownMenuItem(
-                        text = { Text("重命名「${tag.name}」", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        leadingIcon = { Mark(Glyph.Edit, colors.onSurfaceVariant, 18.dp) },
-                        onClick = {
-                            tagsOpen = false
-                            onRenameTag(tag)
-                        },
+                    add(PopupEntry.Divider)
+                    add(
+                        PopupEntry.Item(
+                            label = "重命名「${tag.name}」",
+                            glyph = Glyph.Edit,
+                            onClick = { onRenameTag(tag) },
+                        ),
                     )
-                    DropdownMenuItem(
-                        text = { Text("删除这个标签", color = colors.error) },
-                        leadingIcon = { Mark(Glyph.Trash, colors.error, 18.dp) },
-                        onClick = {
-                            tagsOpen = false
-                            onDeleteTag(tag)
-                        },
+                    add(
+                        PopupEntry.Item(
+                            label = "删除这个标签",
+                            glyph = Glyph.Trash,
+                            destructive = true,
+                            onClick = { onDeleteTag(tag) },
+                        ),
                     )
                 }
             }
+            AnchoredPopupMenu(
+                expanded = tagsOpen,
+                onDismissRequest = { tagsOpen = false },
+                entries = entries,
+            )
         }
+        FilterChip(
+            selected = state.inProgressOnly,
+            onClick = {
+                haptics.performHapticFeedback(if (state.inProgressOnly) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
+                model.toggleInProgressOnly()
+            },
+            label = { Text("继续播放") },
+            leadingIcon = {
+                Mark(Glyph.Play, if (state.inProgressOnly) colors.onSecondaryContainer else colors.onSurfaceVariant, 14.dp)
+            },
+            shape = CircleShape,
+            colors = chipColors,
+            modifier = Modifier.elasticPress(maxScale = 1.05f, pull = 2.dp),
+        )
+        FilterChip(
+            selected = state.withLinkOnly,
+            onClick = {
+                haptics.performHapticFeedback(if (state.withLinkOnly) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
+                model.toggleWithLinkOnly()
+            },
+            label = { Text("带链接") },
+            leadingIcon = {
+                Mark(Glyph.Link, if (state.withLinkOnly) colors.onSecondaryContainer else colors.onSurfaceVariant, 15.dp)
+            },
+            shape = CircleShape,
+            colors = chipColors,
+            modifier = Modifier.elasticPress(maxScale = 1.05f, pull = 2.dp),
+        )
     }
 }
 
@@ -506,23 +574,43 @@ internal fun TagSheet(
 
 @Composable
 internal fun EditTimeMarker(marker: TimeMarker?, timeMs: Long, onDismiss: () -> Unit, onSave: (String) -> Boolean) {
+    val colors = MaterialTheme.colorScheme
     var label by remember(marker?.id, timeMs) { mutableStateOf(marker?.label.orEmpty()) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(28.dp),
+        modifier = Modifier.elasticPress(maxScale = 1.015f, pull = 3.dp),
+        shape = SquircleShape(PrismCorner.Alert),
+        containerColor = colors.floatingContainer,
+        icon = { GlyphBadge(Glyph.Flag, colors.primary, size = 50.dp, iconSize = 24.dp) },
         title = { Text(if (marker == null) "添加时间标记" else "编辑时间标记") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(durationLabel(timeMs), color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleMedium)
-                OutlinedTextField(value = label, onValueChange = { label = it.take(256) },
-                    label = { Text("标记名称（可选）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Text(
+                    durationLabel(timeMs),
+                    color = colors.primary,
+                    style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                )
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it.take(256) },
+                    label = { Text("标记说明（可选）") },
+                    singleLine = true,
+                    shape = SquircleShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         },
-        confirmButton = { TextButton(onClick = { if (onSave(label)) onDismiss() }) { Text("保存标记") } },
+        confirmButton = {
+            androidx.compose.material3.Button(
+                onClick = { if (onSave(label)) onDismiss() },
+                shape = CircleShape,
+            ) { Text("保存标记") }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TimeMarkerList(
     markers: List<TimeMarker>,
@@ -533,26 +621,80 @@ internal fun TimeMarkerList(
     onDelete: (TimeMarker) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    AlertDialog(
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(28.dp),
-        title = { Text("时间标记") },
-        text = {
-            Column(Modifier.heightIn(max = 350.dp).verticalScroll(rememberScrollState())) {
-                if (markers.isEmpty()) Text("还没有时间标记", color = colors.onSurfaceVariant)
-                markers.forEach { marker ->
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f).clickable(role = Role.Button, onClick = { onSeek(marker) }).padding(vertical = 8.dp)) {
-                            Text(durationLabel(marker.timeMs), color = colors.primary, style = MaterialTheme.typography.labelLarge)
-                            if (marker.label.isNotBlank()) Text(marker.label, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        shape = SquircleShape(topStart = 30.dp, topEnd = 30.dp, bottomEnd = 0.dp, bottomStart = 0.dp),
+        containerColor = colors.surfaceContainerLow,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                GlyphBadge(Glyph.Flag, colors.primary, size = 42.dp, iconSize = 20.dp)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("时间书签", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        if (markers.isEmpty()) "记录精彩片段，随时点按直达" else "共 ${markers.size} 个时间点，点按即可跳转",
+                        color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                androidx.compose.material3.FilledTonalButton(
+                    onClick = onAdd,
+                    shape = CircleShape,
+                ) {
+                    Mark(Glyph.Add, colors.onSecondaryContainer, 17.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("记当前点")
+                }
+            }
+            if (markers.isNotEmpty()) {
+                SettingsGroup {
+                    Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                        markers.forEachIndexed { idx, marker ->
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable(role = Role.Button, onClick = { onSeek(marker) })
+                                    .padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    durationLabel(marker.timeMs),
+                                    Modifier
+                                        .background(colors.primaryContainer, CircleShape)
+                                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                                    color = colors.onPrimaryContainer,
+                                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    marker.label.ifBlank { "书签 ${idx + 1}" },
+                                    Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                IconButton(onClick = { onEdit(marker) }) {
+                                    Mark(Glyph.Edit, colors.onSurfaceVariant, 18.dp, "编辑时间标记")
+                                }
+                                IconButton(onClick = { onDelete(marker) }) {
+                                    Mark(Glyph.Trash, colors.destructive, 18.dp, "删除时间标记")
+                                }
+                            }
+                            if (idx < markers.lastIndex) {
+                                SettingsGroupDivider(insetStart = 16.dp)
+                            }
                         }
-                        IconButton(onClick = { onEdit(marker) }) { Mark(Glyph.Edit, colors.onSurfaceVariant, 18.dp, "编辑时间标记") }
-                        IconButton(onClick = { onDelete(marker) }) { Mark(Glyph.Trash, colors.error, 18.dp, "删除时间标记") }
                     }
                 }
             }
-        },
-        confirmButton = { TextButton(onClick = onAdd) { Text("添加当前位置") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("关闭") } },
-    )
+        }
+    }
 }

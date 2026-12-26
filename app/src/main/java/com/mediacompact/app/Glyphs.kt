@@ -26,12 +26,12 @@ import kotlin.math.sin
 
 /** Hand-drawn line icons on a 24 unit grid, so the app needs no icon dependency. */
 internal enum class Glyph {
-    Add, Archive, Back, Backspace, Battery, Bookmark, BookmarkFilled, Check, ChevronDown, ChevronRight, Close, Copy, Display,
-    Download,
-    Edit, ExitFullscreen, Export, External, Eye, EyeOff, Flag, Folder, Forward, Fullscreen, Heart, HeartFilled, Image,
-    Info, Link, ListBullets, Lock, Minus, Moon, More, Music, Muted, Next, Pause, Pip, Play, Previous, Refresh, Repeat, RepeatOne,
-    Restore, Rewind, Search, Sections, SelectAll, Settings, Shield, Shuffle, Sort, Sound, Sparkle, Speed, Stack, Storage, Tag,
-    Trash, Unlock, Video,
+    ABLoop, Add, Archive, ArrowDown, ArrowUp, Back, Backspace, Battery, Bookmark, BookmarkFilled, Camera, Check,
+    ChevronDown, ChevronRight, Close, Copy, Display, Download, DragHandle, Edit, ExitFullscreen, Export, External,
+    Eye, EyeOff, Fingerprint, Flag, Folder, Forward, Fullscreen, Heart, HeartFilled, Image, Info, Invert, Link,
+    ListBullets, Lock, Minus, Moon, More, Music, Muted, Next, Palette, Pause, Pip, Play, Previous, QueueAdd,
+    Refresh, Repeat, RepeatOne, Restore, Rewind, Rotate, Search, Sections, SelectAll, Settings, Share, Shield,
+    Shuffle, Slideshow, Sort, Sound, Sparkle, Speed, Stack, Storage, Sun, Tag, Trash, Unlock, Video,
 }
 
 @Composable
@@ -95,6 +95,15 @@ internal fun DrawScope.drawGlyph(glyph: Glyph, color: Color, weight: Float = 1.8
             line(12f, 14.4f, 12f, 16.4f)
         }
         when (glyph) {
+            Glyph.ABLoop -> {
+                outline { moveTo(4f, 11.5f); lineTo(4f, 9.2f); quadraticTo(4f, 6.2f, 7f, 6.2f); lineTo(19.5f, 6.2f) }
+                outline { moveTo(17.2f, 4f); lineTo(19.5f, 6.2f); lineTo(17.2f, 8.4f) }
+                outline { moveTo(20f, 12.5f); lineTo(20f, 14.8f); quadraticTo(20f, 17.8f, 17f, 17.8f); lineTo(4.5f, 17.8f) }
+                outline { moveTo(6.8f, 15.6f); lineTo(4.5f, 17.8f); lineTo(6.8f, 20f) }
+                drawCircle(color, 1.45f, Offset(9.2f, 12f))
+                drawCircle(color, 1.45f, Offset(14.8f, 12f))
+                line(9.2f, 12f, 14.8f, 12f)
+            }
             Glyph.Add -> {
                 line(12f, 5f, 12f, 19f)
                 line(5f, 12f, 19f, 12f)
@@ -106,6 +115,14 @@ internal fun DrawScope.drawGlyph(glyph: Glyph, color: Color, weight: Float = 1.8
                     lineTo(16.7f, 19.5f); quadraticTo(18.8f, 19.5f, 18.8f, 17.4f); lineTo(18.8f, 9f)
                 }
                 line(10f, 12.8f, 14f, 12.8f)
+            }
+            Glyph.ArrowDown -> {
+                line(12f, 5f, 12f, 19f)
+                outline { moveTo(7f, 14f); lineTo(12f, 19f); lineTo(17f, 14f) }
+            }
+            Glyph.ArrowUp -> {
+                line(12f, 19f, 12f, 5f)
+                outline { moveTo(7f, 10f); lineTo(12f, 5f); lineTo(17f, 10f) }
             }
             Glyph.Back -> {
                 line(5f, 12f, 19f, 12f)
@@ -124,9 +141,86 @@ internal fun DrawScope.drawGlyph(glyph: Glyph, color: Color, weight: Float = 1.8
                 drawRoundRect(color, Offset(19.6f, 10.2f), Size(1.8f, 3.6f), CornerRadius(0.8f), style = Fill)
                 drawRoundRect(color, Offset(5.6f, 9.6f), Size(7.4f, 4.8f), CornerRadius(1.2f), style = Fill)
             }
+            Glyph.Camera -> {
+                outline {
+                    moveTo(4.2f, 8.2f); lineTo(7.4f, 8.2f); lineTo(9f, 5.6f); lineTo(15f, 5.6f); lineTo(16.6f, 8.2f)
+                    lineTo(19.8f, 8.2f); quadraticTo(21f, 8.2f, 21f, 9.6f); lineTo(21f, 17.6f)
+                    quadraticTo(21f, 19.2f, 19.4f, 19.2f); lineTo(4.6f, 19.2f); quadraticTo(3f, 19.2f, 3f, 17.6f)
+                    lineTo(3f, 9.6f); quadraticTo(3f, 8.2f, 4.2f, 8.2f); close()
+                }
+                drawCircle(color, 3.4f, Offset(12f, 13.4f), style = stroke)
+            }
+            Glyph.DragHandle -> {
+                line(5.5f, 8.5f, 18.5f, 8.5f)
+                line(5.5f, 12f, 18.5f, 12f)
+                line(5.5f, 15.5f, 18.5f, 15.5f)
+            }
+            Glyph.Fingerprint -> {
+                drawArc(color, 200f, 140f, false, topLeft = Offset(5f, 4.5f), size = Size(14f, 14f), style = stroke)
+                drawArc(color, 185f, 175f, false, topLeft = Offset(7.4f, 7f), size = Size(9.2f, 10.5f), style = stroke)
+                outline { moveTo(12f, 10.4f); quadraticTo(12f, 16.5f, 14.4f, 19.5f) }
+                outline { moveTo(9.4f, 12.2f); quadraticTo(9.2f, 16.8f, 7.6f, 19.2f) }
+                outline { moveTo(16.6f, 12f); quadraticTo(16.8f, 16.2f, 18.2f, 18.4f) }
+            }
+            Glyph.Invert -> {
+                drawRoundRect(color, Offset(4f, 4f), Size(16f, 16f), CornerRadius(4.6f), style = stroke)
+                solid {
+                    moveTo(4.6f, 19.4f); lineTo(19.4f, 4.6f); lineTo(19.4f, 16.4f)
+                    quadraticTo(19.4f, 19.4f, 16.4f, 19.4f); close()
+                }
+            }
             Glyph.Link -> rotate(-45f, Offset(12f, 12f)) {
                 drawRoundRect(color, Offset(2.6f, 8.8f), Size(10.6f, 6.4f), CornerRadius(3.2f), style = stroke)
                 drawRoundRect(color, Offset(10.8f, 8.8f), Size(10.6f, 6.4f), CornerRadius(3.2f), style = stroke)
+            }
+            Glyph.Palette -> {
+                outline {
+                    moveTo(12f, 3.6f)
+                    cubicTo(16.9f, 3.6f, 20.6f, 7.2f, 20.6f, 11.6f)
+                    cubicTo(20.6f, 14.2f, 18.6f, 15.8f, 16.3f, 15.8f)
+                    lineTo(14.7f, 15.8f)
+                    cubicTo(13.7f, 15.8f, 13.2f, 16.5f, 13.6f, 17.5f)
+                    cubicTo(14.1f, 18.8f, 13.3f, 20.4f, 11.6f, 20.4f)
+                    cubicTo(7f, 20.4f, 3.4f, 16.7f, 3.4f, 12f)
+                    cubicTo(3.4f, 7.3f, 7.2f, 3.6f, 12f, 3.6f)
+                    close()
+                }
+                drawCircle(color, 1.35f, Offset(8f, 10.6f))
+                drawCircle(color, 1.35f, Offset(11.2f, 7.6f))
+                drawCircle(color, 1.35f, Offset(15.2f, 9f))
+                drawCircle(color, 1.35f, Offset(8.4f, 14.6f))
+            }
+            Glyph.QueueAdd -> {
+                line(4f, 7f, 14.5f, 7f)
+                line(4f, 12f, 12.5f, 12f)
+                line(4f, 17f, 11.5f, 17f)
+                line(17.5f, 12.5f, 17.5f, 19.5f)
+                line(14f, 16f, 21f, 16f)
+            }
+            Glyph.Rotate -> {
+                drawArc(color, -60f, 275f, false, topLeft = Offset(4.6f, 4.8f), size = Size(14.8f, 14.8f), style = stroke)
+                outline { moveTo(14.8f, 3.4f); lineTo(18.5f, 6.2f); lineTo(15.2f, 9.2f) }
+            }
+            Glyph.Share -> {
+                drawCircle(color, 2.5f, Offset(6.2f, 12f), style = stroke)
+                drawCircle(color, 2.5f, Offset(17.4f, 6.2f), style = stroke)
+                drawCircle(color, 2.5f, Offset(17.4f, 17.8f), style = stroke)
+                line(8.5f, 10.8f, 15.1f, 7.4f)
+                line(8.5f, 13.2f, 15.1f, 16.6f)
+            }
+            Glyph.Slideshow -> {
+                drawRoundRect(color, Offset(3.2f, 4.6f), Size(17.6f, 13.6f), CornerRadius(3.4f), style = stroke)
+                solid { moveTo(10.3f, 8.8f); lineTo(15.1f, 11.4f); lineTo(10.3f, 14f); close() }
+                line(8f, 20.6f, 16f, 20.6f)
+            }
+            Glyph.Sun -> {
+                drawCircle(color, 4.2f, Offset(12f, 12f), style = stroke)
+                for (step in 0 until 8) {
+                    val angle = Math.toRadians(step * 45.0)
+                    val c = cos(angle).toFloat()
+                    val s = sin(angle).toFloat()
+                    line(12f + c * 6.8f, 12f + s * 6.8f, 12f + c * 9.3f, 12f + s * 9.3f)
+                }
             }
             Glyph.Stack -> {
                 outline {

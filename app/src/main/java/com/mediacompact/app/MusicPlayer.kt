@@ -326,6 +326,93 @@ internal class MusicPlayer private constructor(
         }
     }
 
+    /** Inserts [entry] right after the currently playing track, or starts playing if the queue is empty. */
+    fun playNext(entry: MediaEntry) {
+        val currentQueue = state.value.queue
+        if (currentQueue.isEmpty()) {
+            play(listOf(entry), 0)
+            return
+        }
+        if (state.value.current?.id == entry.id) return
+        val existingIdx = currentQueue.indexOfFirst { it.id == entry.id }
+        connect { player ->
+            if (existingIdx in 0 until player.mediaItemCount && player.getMediaItemAt(existingIdx).mediaId == entry.id) {
+                player.removeMediaItem(existingIdx)
+            }
+            val anchor = player.currentMediaItemIndex.coerceAtLeast(0)
+            val insertAt = (anchor + 1).coerceIn(0, player.mediaItemCount)
+            player.addMediaItem(insertAt, mediaItem(entry))
+            val updated = state.value.queue.filterNot { it.id == entry.id }.toMutableList().apply {
+                add(insertAt.coerceIn(0, size), entry)
+            }
+            val curId = player.currentMediaItem?.mediaId
+            val nextIdx = updated.indexOfFirst { it.id == curId }.takeIf { it >= 0 } ?: anchor.coerceIn(0, updated.lastIndex)
+            mutableState.update { it.copy(queue = updated, index = nextIdx) }
+        }
+    }
+
+    /** Appends [entry] to the end of the active queue, or starts playing if the queue is empty. */
+    fun enqueue(entry: MediaEntry) {
+        val currentQueue = state.value.queue
+        if (currentQueue.isEmpty()) {
+            play(listOf(entry), 0)
+            return
+        }
+        if (state.value.current?.id == entry.id) return
+        val existingIdx = currentQueue.indexOfFirst { it.id == entry.id }
+        connect { player ->
+            if (existingIdx in 0 until player.mediaItemCount && player.getMediaItemAt(existingIdx).mediaId == entry.id) {
+                player.moveMediaItem(existingIdx, (player.mediaItemCount - 1).coerceAtLeast(0))
+            } else {
+                player.addMediaItem(mediaItem(entry))
+            }
+            val updated = state.value.queue.filterNot { it.id == entry.id } + entry
+            val curId = player.currentMediaItem?.mediaId
+            val nextIdx = updated.indexOfFirst { it.id == curId }.takeIf { it >= 0 } ?: state.value.index.coerceIn(0, updated.lastIndex)
+            mutableState.update { it.copy(queue = updated, index = nextIdx) }
+        }
+    }
+
+    /** Moves a track within the live queue without interrupting the currently playing item. */
+    fun moveQueueItem(from: Int, to: Int) {
+        val list = state.value.queue
+        if (from !in list.indices || to !in list.indices || from == to) return
+        val currentId = state.value.current?.id
+        val updated = list.toMutableList().apply {
+            val moved = removeAt(from)
+            add(to, moved)
+        }
+        val nextIndex = currentId?.let { id -> updated.indexOfFirst { it.id == id } }?.takeIf { it >= 0 } ?: state.value.index
+        mutableState.update { it.copy(queue = updated, index = nextIndex) }
+        connect { player ->
+            if (from in 0 until player.mediaItemCount && to in 0 until player.mediaItemCount) {
+                player.moveMediaItem(from, to)
+            }
+        }
+    }
+
+    /** Removes the item at [index] from the queue, or stops playback if it was the last item. */
+    fun removeQueueAt(index: Int) {
+        val list = state.value.queue
+        if (index !in list.indices) return
+        if (list.size <= 1) {
+            stop()
+            return
+        }
+        val currentId = state.value.current?.id
+        val removingCurrent = index == state.value.index
+        val updated = list.toMutableList().apply { removeAt(index) }
+        val nextIndex = if (removingCurrent) {
+            index.coerceIn(0, updated.lastIndex)
+        } else {
+            currentId?.let { id -> updated.indexOfFirst { it.id == id } }?.takeIf { it >= 0 } ?: 0
+        }
+        mutableState.update { it.copy(queue = updated, index = nextIndex) }
+        connect { player ->
+            if (index in 0 until player.mediaItemCount) player.removeMediaItem(index)
+        }
+    }
+
     /** Keeps queue entries current after labels change elsewhere. */
     fun replace(entry: MediaEntry) = mutableState.update { state ->
         if (state.queue.none { it.id == entry.id }) state else state.copy(queue = state.queue.map { if (it.id == entry.id) entry else it })

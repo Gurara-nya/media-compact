@@ -183,7 +183,10 @@ internal fun MediaCompactApp(model: LibraryViewModel) {
 @Composable
 private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
     val state by model.state.collectAsState()
+    val local by model.local.collectAsState()
     val settings by model.settings.collectAsState()
+    val theme by model.theme.collectAsState()
+    val incoming by model.incoming.collectAsState()
     val music by model.music.state.collectAsState()
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
@@ -191,6 +194,9 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
     var destination by rememberSaveable { mutableStateOf(Destination.Gallery) }
     var pendingDelete by remember { mutableStateOf<List<MediaEntry>?>(null) }
     var tagsFor by rememberSaveable { mutableStateOf<String?>(null) }
+    var renameFor by remember { mutableStateOf<String?>(null) }
+    var batchRenameEntries by remember { mutableStateOf<List<MediaEntry>?>(null) }
+    var pendingBatchExport by remember { mutableStateOf<List<MediaEntry>?>(null) }
     var createBackup by remember { mutableStateOf(false) }
     var restoreUri by rememberSaveable { mutableStateOf<String?>(null) }
     var selection by rememberSaveable(stateSaver = SelectionSaver) { mutableStateOf(emptySet<String>()) }
@@ -230,6 +236,15 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
         val entry = model.state.value.opened
         if (result.resultCode == Activity.RESULT_OK && entry != null && uri != null) model.export(entry, uri)
     }
+    val folderExportPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+        model.endExternal()
+        val batch = pendingBatchExport
+        pendingBatchExport = null
+        if (treeUri != null && !batch.isNullOrEmpty()) model.exportBatch(batch, treeUri)
+    }
+    val shareLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        model.endExternal()
+    }
     val backupDestination = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         model.endExternal()
         model.backupDestinationSelected(uri)
@@ -265,7 +280,10 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
     }
 
     // A new filter or search starts from the top with the header expanded; selections do not carry over.
-    val filterKey = listOf(state.filter, state.query, state.selectedTag?.key, state.sort, state.grouped)
+    val filterKey = listOf(
+        state.filter, state.query, state.selectedTag?.key, state.sort,
+        state.reverseSort, state.inProgressOnly, state.withLinkOnly, state.untaggedOnly, state.grouped,
+    )
     val appliedFilter = remember { arrayOf<Any?>(filterKey) }
     LaunchedEffect(filterKey) {
         if (appliedFilter[0] == filterKey) return@LaunchedEffect
@@ -281,7 +299,7 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
     val sourcesLayer = rememberPageLayer(destination == Destination.Sources)
     val duplicatesLayer = rememberPageLayer(destination == Destination.Duplicates)
     val backScope = rememberCoroutineScope()
-    PredictiveBackHandler(enabled = destination != Destination.Gallery && state.opened == null && !playerOpen) { events ->
+    PredictiveBackHandler(enabled = destination != Destination.Gallery && state.opened == null && local.opened == null && !playerOpen) { events ->
         val layer = when (destination) {
             Destination.Sources -> sourcesLayer
             Destination.Duplicates -> duplicatesLayer
@@ -303,6 +321,33 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
             Intent(Intent.ACTION_VIEW, uri),
         ).any { intent -> runCatching { context.startActivity(intent) }.isSuccess }
         if (!opened) model.notify("没有可以打开这个链接的应用")
+    }
+
+    fun shareEntries(entries: List<MediaEntry>) {
+        val chooser = VaultShareProvider.shareIntent(context, entries) ?: return
+        model.beginExternal()
+        val launched = runCatching { shareLauncher.launch(chooser) }.isSuccess
+        if (!launched) {
+            model.endExternal()
+            model.notify("无法打开系统分享面板")
+        }
+    }
+
+    fun randomPick() {
+        val pool = state.items
+        if (pool.isEmpty()) return
+        if (state.filter == MediaFilter.Audio || pool.all { it.audio }) {
+            model.playQueue(pool, shuffle = true)
+            playerOpen = true
+        } else {
+            val pick = pool.random()
+            if (pick.audio) {
+                model.playAudio(pick)
+                playerOpen = true
+            } else {
+                model.open(pick, null)
+            }
+        }
     }
 
     // A viewer opened from one section of the grouped library pages through that section only. The section's
@@ -329,13 +374,20 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
     val viewerVisibility = remember { MutableTransitionState(state.opened != null) }
     viewerVisibility.targetState = state.opened != null
     val viewerActive = viewerVisibility.currentState || viewerVisibility.targetState
-    // The label sheet belongs to the item it was opened for; moving on closes it for good.
-    LaunchedEffect(state.opened?.id) { if (tagsFor != null && tagsFor != state.opened?.id) tagsFor = null }
+    val tempViewerVisibility = remember { MutableTransitionState(local.opened != null) }
+    tempViewerVisibility.targetState = state.opened == null && local.opened != null
+    // The label sheet belongs to the item it was opened for; moving on in the viewer closes it for good.
+    val previousOpenedId = remember { arrayOf<String?>(null) }
+    LaunchedEffect(state.opened?.id) {
+        val currentId = state.opened?.id
+        if (previousOpenedId[0] != null && previousOpenedId[0] != currentId && tagsFor != null) tagsFor = null
+        previousOpenedId[0] = currentId
+    }
 
     SharedTransitionLayout(Modifier.fillMaxSize().background(colors.background)) {
         CompositionLocalProvider(LocalSharedTransition provides this) {
             Box(Modifier.fillMaxSize()) {
-                val viewerOpen = state.opened != null
+                val viewerOpen = state.opened != null || local.opened != null
                 val onGallery = destination == Destination.Gallery && !viewerOpen
                 val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
                 val miniVisible = track != null && !playerOpen && !viewerOpen && !typing && selection.isEmpty()
@@ -364,6 +416,29 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                         },
                         onDelete = { pendingDelete = it },
                         onMoveSources = { ids -> model.prepareBatchMove(ids) },
+                        onShare = ::shareEntries,
+                        onBatchExport = { entries ->
+                            val vaultOnly = entries.filterNot { it.local }
+                            if (vaultOnly.isNotEmpty() && model.state.value.busy == null) {
+                                pendingBatchExport = vaultOnly
+                                model.beginExternal()
+                                val launched = runCatching { folderExportPicker.launch(null) }.isSuccess
+                                if (!launched) {
+                                    pendingBatchExport = null
+                                    model.endExternal()
+                                    model.notify("无法打开文件夹选择器")
+                                }
+                            }
+                        },
+                        onBatchRename = { entries ->
+                            val vaultOnly = entries.filterNot { it.local }
+                            if (vaultOnly.isNotEmpty()) batchRenameEntries = vaultOnly
+                        },
+                        onPlaySelection = { entries ->
+                            model.playQueue(entries)
+                            playerOpen = true
+                        },
+                        onRandom = ::randomPick,
                         onLock = onLock,
                         onPlayAudio = { entry, section ->
                             model.playAudio(entry, section)
@@ -397,15 +472,24 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                         )
                     }
                 }
-                PageLayerHost(settingsLayer, destination.depth >= Destination.Settings.depth) {
+                PageLayerHost(
+                    layer = settingsLayer,
+                    visible = destination.depth >= Destination.Settings.depth,
+                    onBack = if (destination == Destination.Settings) ({ destination = Destination.Gallery }) else null,
+                ) {
                     Box(
                         Modifier.fillMaxSize().pageBeneath(sourcesLayer).pageBeneath(duplicatesLayer)
                             .then(if (destination.depth > Destination.Settings.depth) Modifier.clearAndSetSemantics { } else Modifier),
                     ) {
                         SettingsScreen(
                             state = settings,
+                            theme = theme,
                             busy = state.busy,
                             onBack = { destination = Destination.Gallery },
+                            onThemeModeChange = model::setThemeMode,
+                            onPaletteChange = model::setAccentPalette,
+                            onPureBlackChange = model::setPureBlack,
+                            onTintedSurfacesChange = model::setTintedSurfaces,
                             onCleanup = { destination = Destination.Sources },
                             onDuplicates = { destination = Destination.Duplicates },
                             onCreateBackup = { createBackup = true },
@@ -421,6 +505,7 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                             onRefresh = { model.refreshSettings() },
                             onLockNow = { onLock(Offset.Unspecified) },
                             onAutoLockChange = model::setAutoLock,
+                            onBiometricUnlockChange = model::setBiometricUnlock,
                             onChangePin = { changePin = true },
                             pipSupported = pip?.supported == true,
                             onBackgroundVideoChange = model::setBackgroundVideo,
@@ -444,7 +529,11 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                         )
                     }
                 }
-                PageLayerHost(sourcesLayer, destination == Destination.Sources) {
+                PageLayerHost(
+                    layer = sourcesLayer,
+                    visible = destination == Destination.Sources,
+                    onBack = { destination = Destination.Settings },
+                ) {
                     SourceCleanupScreen(
                         state = settings,
                         busy = state.busy,
@@ -456,7 +545,11 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                         onRefresh = { model.refreshSettings(includeSources = true) },
                     )
                 }
-                PageLayerHost(duplicatesLayer, destination == Destination.Duplicates) {
+                PageLayerHost(
+                    layer = duplicatesLayer,
+                    visible = destination == Destination.Duplicates,
+                    onBack = { destination = Destination.Settings },
+                ) {
                     DuplicatesScreen(
                         scan = duplicates,
                         busy = state.busy,
@@ -496,7 +589,16 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                                 }
                             },
                             onFavorite = { model.toggleMarked(current) },
+                            onEditTags = { tagsFor = current.id },
                             onEditLink = { linkFor = current.id },
+                            onRename = { renameFor = current.id },
+                            onShare = { shareEntries(listOf(current)) },
+                            onEnqueueNext = if (current.audio || current.video) {
+                                {
+                                    model.music.playNext(current)
+                                    model.notify("已加入下一首播放")
+                                }
+                            } else null,
                             onOpenLink = ::openLink,
                             onPromoteCover = { image -> model.promoteCover(current, image) },
                             onRemoveCover = { image -> model.removeCover(current, image) },
@@ -535,6 +637,46 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                             }
                         },
                         onEditTags = { tagsFor = it.id },
+                        onRename = { renameFor = it.id },
+                        onShare = { shareEntries(listOf(it)) },
+                        onOpenLink = ::openLink,
+                        onPlayAsAudio = { entry, positionMs, speed ->
+                            model.open(null)
+                            model.music.play(listOf(entry), 0)
+                            model.music.setSpeed(speed)
+                            model.music.seekTo(positionMs)
+                        },
+                    )
+                }
+
+                AnimatedVisibility(
+                    visibleState = tempViewerVisibility,
+                    enter = EnterTransition.None,
+                    exit = ExitTransition.None,
+                    label = "tempViewer",
+                ) {
+                    val localVisuals = remember(local.items) { local.items.filterNot { it.audio } }
+                    MediaViewer(
+                        visibility = this,
+                        opened = local.opened,
+                        items = localVisuals,
+                        section = null,
+                        canLoadMore = false,
+                        busy = false,
+                        model = model,
+                        onOpen = model::showLocal,
+                        onClose = { model.showLocal(null) },
+                        onMove = {},
+                        onRemove = {},
+                        onExport = {},
+                        onEditTags = {},
+                        onShare = { shareEntries(listOf(it)) },
+                        onPlayAsAudio = { entry, positionMs, speed ->
+                            model.showLocal(null)
+                            model.music.play(listOf(entry), 0)
+                            model.music.setSpeed(speed)
+                            model.music.seekTo(positionMs)
+                        },
                     )
                 }
 
@@ -544,7 +686,14 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                     exit = fadeOut(tween(220, delayMillis = 60)),
                     label = "nowPlaying",
                 ) {
-                    NowPlaying(visibility = this, music = music, model = model, palette = palette, onCollapse = { playerOpen = false })
+                    NowPlaying(
+                        visibility = this,
+                        music = music,
+                        model = model,
+                        palette = palette,
+                        onCollapse = { playerOpen = false },
+                        onShare = { shareEntries(listOf(it)) },
+                    )
                 }
 
                 val miniLift = when {
@@ -593,15 +742,69 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
         })
     }
 
-    state.opened?.takeIf { it.id == tagsFor }?.let { entry ->
-        TagSheet(
-            entry = entry,
-            catalog = state.catalogTags,
-            onFavorite = { model.toggleMarked(entry) },
-            onTag = { tag -> model.toggleTag(listOf(entry), tag) },
-            onCreate = { name -> model.createTag(listOf(entry), name) },
-            onLink = { link -> model.setLink(entry, link) },
-            onDismiss = { tagsFor = null },
+    tagsFor?.let { id ->
+        val entry = state.opened?.takeIf { it.id == id } ?: state.items.firstOrNull { it.id == id }
+        if (entry == null) {
+            LaunchedEffect(id) { tagsFor = null }
+        } else {
+            TagSheet(
+                entry = entry,
+                catalog = state.catalogTags,
+                onFavorite = { model.toggleMarked(entry) },
+                onTag = { tag -> model.toggleTag(listOf(entry), tag) },
+                onCreate = { name -> model.createTag(listOf(entry), name) },
+                onLink = { link -> model.setLink(entry, link) },
+                onDismiss = { tagsFor = null },
+            )
+        }
+    }
+
+    renameFor?.let { id ->
+        val entry = state.opened?.takeIf { it.id == id } ?: state.items.firstOrNull { it.id == id }
+        if (entry == null) {
+            LaunchedEffect(id) { renameFor = null }
+        } else {
+            RenameMediaDialog(
+                entry = entry,
+                onDismiss = { renameFor = null },
+                onConfirm = { newName -> model.renameMedia(entry, newName) },
+            )
+        }
+    }
+
+    batchRenameEntries?.let { entries ->
+        BatchRenameDialog(
+            entries = entries,
+            onDismiss = { batchRenameEntries = null },
+            onConfirm = { prefix, startNumber ->
+                model.batchRenameMedia(entries, prefix, startNumber).also {
+                    if (it) {
+                        batchRenameEntries = null
+                        selection = emptySet()
+                    }
+                }
+            },
+        )
+    }
+
+    incoming?.let { payload ->
+        IncomingShareSheet(
+            payload = payload,
+            catalogTags = state.catalogTags,
+            onImport = { marked, tags, link ->
+                model.dismissIncoming()
+                model.add(
+                    uris = payload.uris,
+                    initialMarked = marked,
+                    initialTags = tags,
+                    initialLink = link,
+                )
+            },
+            onPlayOnly = {
+                model.dismissIncoming()
+                model.openLocal(payload.uris, autoOpenFirst = true)
+            },
+            onDismiss = model::dismissIncoming,
         )
     }
 

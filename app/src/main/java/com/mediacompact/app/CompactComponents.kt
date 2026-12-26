@@ -7,9 +7,9 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -19,6 +19,9 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -30,7 +33,6 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,15 +42,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarData
@@ -57,36 +58,58 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 internal fun lerpFloat(start: Float, stop: Float, fraction: Float) = start + (stop - start) * fraction
@@ -101,15 +124,20 @@ internal fun IconAction(
     enabled: Boolean = true,
     size: Dp = 48.dp,
     iconSize: Dp = 22.dp,
+    elastic: Boolean = true,
 ) {
-    IconButton(onClick = onClick, modifier = modifier.size(size), enabled = enabled) {
+    IconButton(
+        onClick = onClick,
+        modifier = modifier.size(size).elasticPress(enabled = enabled && elastic, maxScale = 1.12f, pull = 2.5.dp),
+        enabled = enabled,
+    ) {
         Mark(glyph, if (enabled) tint else tint.copy(alpha = 0.38f), iconSize, description)
     }
 }
 
 /**
- * Indeterminate loader: a rounded square that spins while breathing into a circle and back, a calmer and
- * more characterful stand-in for the spinning arc.
+ * Indeterminate loader: a continuous squircle that spins while breathing into a circle and back, a calmer
+ * and more characterful stand-in for the spinning arc.
  */
 @Composable
 internal fun LoadingIndicator(modifier: Modifier = Modifier, color: Color = MaterialTheme.colorScheme.primary) {
@@ -134,11 +162,20 @@ internal fun LoadingIndicator(modifier: Modifier = Modifier, color: Color = Mate
     }
 }
 
-/** Tinted circular badge that carries a glyph, used in lists and dialogs. */
+/** Tinted squircle/circular badge that carries a glyph, used in grouped rows and dialogs. */
 @Composable
-internal fun GlyphBadge(glyph: Glyph, tint: Color, modifier: Modifier = Modifier, size: Dp = 40.dp, iconSize: Dp = 22.dp) {
+internal fun GlyphBadge(
+    glyph: Glyph,
+    tint: Color,
+    modifier: Modifier = Modifier,
+    size: Dp = 40.dp,
+    iconSize: Dp = 21.dp,
+) {
     Box(
-        modifier.size(size).clip(CircleShape).background(tint.copy(alpha = 0.13f)),
+        modifier
+            .size(size)
+            .clip(SquircleShape(size * 0.32f))
+            .background(tint.copy(alpha = 0.14f)),
         contentAlignment = Alignment.Center,
     ) { Mark(glyph, tint, iconSize) }
 }
@@ -146,7 +183,6 @@ internal fun GlyphBadge(glyph: Glyph, tint: Color, modifier: Modifier = Modifier
 /**
  * Large title that collapses into a pinned bar as content scrolls. The title glides and shrinks into place
  * instead of cross-fading, and any [below] content (tabs, chips) scrolls away underneath the pinned row.
- * Uses the window insets that ignore bar visibility so the layout never jumps when the viewer hides the bars.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -169,7 +205,7 @@ internal fun CollapsingHeader(
     val topDp = with(density) { top.toDp() }
     val visibility by animateFloatAsState(if (titleVisible) 1f else 0f, Motion.smooth(), label = "headerTitle")
     val container by animateColorAsState(
-        if (elevated) colors.surfaceContainer else colors.background, tween(280), label = "headerColor",
+        if (elevated) colors.surfaceContainer else colors.background, tween(240), label = "headerColor",
     )
     val collapsedScale = typography.titleLarge.fontSize.value / typography.headlineLarge.fontSize.value
     Layout(
@@ -229,8 +265,12 @@ internal fun CollapsingHeader(
 }
 
 /**
- * Segmented control whose indicator stretches toward the new segment before the trailing edge
- * catches up, so switching filters reads as one fluid motion instead of a jump.
+ * Interactive 2nd-order ODE physics segmented control ported from FlClash / prism_ui (`SegmentedControl`).
+ * - Pressing or dragging the active thumb lifts it into a floating pill lens that follows the finger and
+ *   stretches/squashes at constant area with its speed (`k=162, c=7.6`).
+ * - Tapping another segment dims its label on touch-down and glides the thumb across on release (`k=240.25, c=26.35`).
+ * - Dual-layer clipped rendering paints `onPrimary` text inside the moving pill and `onSurfaceVariant` outside it,
+ *   so letters invert cleanly right across the thumb's curved boundary.
  */
 @Composable
 internal fun SegmentedTabs(
@@ -239,50 +279,322 @@ internal fun SegmentedTabs(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    if (labels.isEmpty()) return
     val colors = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
-    val previous = remember { intArrayOf(selected) }
-    val forward = selected >= previous[0]
-    SideEffect { previous[0] = selected }
-    val lead = spring<Float>(dampingRatio = 0.8f, stiffness = 700f)
-    val trail = spring<Float>(dampingRatio = 0.8f, stiffness = 260f)
-    val start by animateFloatAsState(selected.toFloat(), if (forward) trail else lead, label = "tabStart")
-    val end by animateFloatAsState(selected + 1f, if (forward) lead else trail, label = "tabEnd")
-    val indicator = if (colors.isLight) colors.surfaceContainerLowest else colors.surfaceContainerHighest
+    val density = LocalDensity.current
+    val currentSelected by rememberUpdatedState(selected.coerceIn(0, labels.lastIndex))
+    val currentOnSelect by rememberUpdatedState(onSelect)
+
+    val insetPx = with(density) { 4.dp.toPx() }
+    val heightPx = with(density) { 44.dp.toPx() }
+    val thumbHeightPx = heightPx - insetPx * 2f
+    val liftXPx = with(density) { 6.dp.toPx() }
+    val liftYPx = with(density) { 4.dp.toPx() }
+    val reachPx = with(density) { 10.dp.toPx() }
+    val liftDistancePx = with(density) { 30.dp.toPx() }
+
+    var widthPx by remember { mutableFloatStateOf(0f) }
+    val segWidthPx = if (widthPx > insetPx * 2f) (widthPx - insetPx * 2f) / labels.size else 1f
+    fun centerOf(index: Int) = insetPx + (index + 0.5f) * segWidthPx
+    fun indexAt(x: Float): Int = floor((x - insetPx) / segWidthPx).toInt().coerceIn(0, labels.lastIndex)
+
+    var x by remember { mutableFloatStateOf(0f) }
+    var vx by remember { mutableFloatStateOf(0f) }
+    var lift by remember { mutableFloatStateOf(0f) }
+    var vlift by remember { mutableFloatStateOf(0f) }
+    var stretch by remember { mutableFloatStateOf(1f) }
+    var vstretch by remember { mutableFloatStateOf(0f) }
+    var initialized by remember { mutableStateOf(false) }
+
+    var dragging by remember { mutableStateOf(false) }
+    var fingerX by remember { mutableFloatStateOf(0f) }
+    var pressedSegment by remember { mutableIntStateOf(-1) }
+    var wakeCount by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(widthPx, labels.size) {
+        if (widthPx > 0f) {
+            val target = centerOf(currentSelected)
+            if (!initialized) {
+                x = target
+                fingerX = target
+                initialized = true
+            } else if (!dragging) {
+                wakeCount++
+            }
+        }
+    }
+
+    LaunchedEffect(selected) {
+        if (initialized && !dragging) wakeCount++
+    }
+
+    // 2nd-order ODE stepper modeled directly on prism_ui's _SegmentedControlState._advance
+    LaunchedEffect(wakeCount, dragging, selected, widthPx) {
+        if (!initialized || widthPx <= 0f) return@LaunchedEffect
+        var lastNanos = 0L
+        while (true) {
+            var done = false
+            withFrameNanos { nanos ->
+                val dt = if (lastNanos == 0L) 0.016f else ((nanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                lastNanos = nanos
+                val goal = if (dragging) fingerX else centerOf(currentSelected)
+                val liftGoal = if (dragging || abs(goal - x) > liftDistancePx) 1f else 0f
+                if (dt > 0f) {
+                    val steps = ceil(dt / 0.004f).toInt().coerceAtLeast(1)
+                    val h = dt / steps
+                    val k = if (dragging) 500f else 240.25f
+                    val c = if (dragging) 39f else 26.35f
+                    repeat(steps) {
+                        vx += (k * (goal - x) - c * vx) * h
+                        x += vx * h
+                        vlift += (600f * (liftGoal - lift) - 48f * vlift) * h
+                        lift += vlift * h
+                        val speedPts = abs(vx) / density.density.coerceAtLeast(1f)
+                        val targetStretch = 1f + 1.25e-4f * speedPts
+                        vstretch += (162f * (targetStretch - stretch) - 7.6f * vstretch) * h
+                        stretch += vstretch * h
+                    }
+                }
+                if (!dragging &&
+                    abs(goal - x) < 0.2f &&
+                    abs(vx) < 1f &&
+                    abs(liftGoal - lift) < 0.004f &&
+                    abs(vlift) < 0.02f &&
+                    abs(stretch - 1f) < 0.004f &&
+                    abs(vstretch) < 0.03f
+                ) {
+                    x = goal
+                    lift = 0f
+                    stretch = 1f
+                    vx = 0f
+                    vlift = 0f
+                    vstretch = 0f
+                    done = true
+                }
+            }
+            if (done) break
+        }
+    }
+
+    val clampedStretch = stretch.coerceIn(0.76f, 1.45f)
+    val clampedLift = lift.coerceIn(0f, 1.15f)
+    val lensW = (segWidthPx + 2f * liftXPx * clampedLift) * clampedStretch
+    val lensH = (thumbHeightPx + 2f * liftYPx * clampedLift) / clampedStretch.toDouble().pow(1.05).toFloat()
+    val lensRect = Rect(
+        left = x - lensW / 2f,
+        top = heightPx / 2f - lensH / 2f,
+        right = x + lensW / 2f,
+        bottom = heightPx / 2f + lensH / 2f,
+    )
 
     BoxWithConstraints(
-        modifier.fillMaxWidth().height(44.dp).clip(CircleShape)
-            .background(colors.surfaceContainerHigh).padding(4.dp).selectableGroup(),
-    ) {
-        val segment = constraints.maxWidth / labels.size.toFloat()
-        Box(
-            Modifier.fillMaxHeight()
-                .layout { measurable, constraints ->
-                    val width = ((end - start) * segment).roundToInt().coerceAtLeast(0)
-                    val placeable = measurable.measure(constraints.copy(minWidth = width, maxWidth = width))
-                    layout(width, placeable.height) { placeable.place((start * segment).roundToInt(), 0) }
+        modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .selectableGroup()
+            .pointerInput(labels.size, segWidthPx, widthPx) {
+                if (widthPx <= 0f) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val hitIndex = indexAt(down.position.x)
+                    val onThumb = abs(down.position.x - x) <= max(lensW / 2f, segWidthPx / 2f) && hitIndex == currentSelected
+                    var grabbing = onThumb
+                    var grabDelta = if (onThumb) down.position.x - x else 0f
+                    var hovered = hitIndex
+                    if (grabbing) {
+                        dragging = true
+                        fingerX = x
+                        wakeCount++
+                    } else {
+                        pressedSegment = hitIndex
+                    }
+                    var cancelled = false
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                        if (change == null || !change.pressed) break
+                        val dx = change.position.x - down.position.x
+                        val dy = change.position.y - down.position.y
+                        if (!grabbing && abs(dy) > viewConfiguration.touchSlop * 1.4f && abs(dy) > abs(dx)) {
+                            cancelled = true
+                            pressedSegment = -1
+                            break
+                        }
+                        if (!grabbing && abs(dx) > viewConfiguration.touchSlop) {
+                            // Promote horizontal swipe anywhere on the bar into a live thumb drag!
+                            grabbing = true
+                            pressedSegment = -1
+                            dragging = true
+                            grabDelta = 0f
+                        }
+                        if (grabbing) {
+                            change.consume()
+                            val minC = centerOf(0) - reachPx
+                            val maxC = centerOf(labels.lastIndex) + reachPx
+                            fingerX = (change.position.x - grabDelta).coerceIn(minC, maxC)
+                            wakeCount++
+                            val nowIndex = indexAt(fingerX)
+                            if (nowIndex != hovered) {
+                                hovered = nowIndex
+                                haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
+                            }
+                        }
+                    }
+                    pressedSegment = -1
+                    if (grabbing) {
+                        val chosen = if (cancelled) currentSelected else indexAt(fingerX)
+                        dragging = false
+                        wakeCount++
+                        if (chosen != currentSelected) {
+                            haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                            currentOnSelect(chosen)
+                        }
+                    } else if (!cancelled && hitIndex != currentSelected) {
+                        haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                        currentOnSelect(hitIndex)
+                    }
                 }
-                .shadow(if (colors.isLight) 2.dp else 0.dp, CircleShape)
-                .background(indicator, CircleShape),
+            },
+    ) {
+        val currentWidth = constraints.maxWidth.toFloat()
+        if (currentWidth != widthPx) widthPx = currentWidth
+
+        // Track background
+        Box(
+            Modifier
+                .fillMaxSize()
+                .clip(CircleShape)
+                .background(colors.surfaceContainerHigh),
         )
-        Row(Modifier.fillMaxSize()) {
+
+        val lensPath = remember { Path() }
+        val updateLensPath: () -> Path = {
+            lensPath.reset()
+            val radius = lensRect.height / 2f
+            lensPath.addRoundRect(RoundRect(lensRect, CornerRadius(radius, radius)))
+            lensPath
+        }
+
+        // Layer 1: unselected labels clipped OUTSIDE the live thumb pill + semantic tap targets
+        Row(
+            Modifier
+                .fillMaxSize()
+                .padding(4.dp)
+                .drawWithContent {
+                    val shift = Offset(-4.dp.toPx(), -4.dp.toPx())
+                    val localRect = lensRect.translate(shift)
+                    val path = Path().apply {
+                        addRoundRect(RoundRect(localRect, CornerRadius(localRect.height / 2f)))
+                    }
+                    clipPath(path, clipOp = ClipOp.Difference) {
+                        this@drawWithContent.drawContent()
+                    }
+                },
+        ) {
             labels.forEachIndexed { index, label ->
                 val active = index == selected
-                val textColor by animateColorAsState(
-                    if (active) colors.primary else colors.onSurfaceVariant, tween(220), label = "tabText",
+                val dimAlpha by animateFloatAsState(
+                    if (pressedSegment == index && !active) 0.28f else 1f,
+                    spring(dampingRatio = 0.85f, stiffness = 420f),
+                    label = "segDim",
                 )
                 Box(
-                    Modifier.weight(1f).fillMaxHeight().clip(CircleShape)
-                        .selectable(active, role = Role.Tab) {
-                            if (!active) {
-                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
-                                onSelect(index)
+                    Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .semantics {
+                            role = Role.Tab
+                            this.selected = active
+                            contentDescription = label
+                            onClick {
+                                if (!active) onSelect(index)
+                                true
                             }
                         },
                     contentAlignment = Alignment.Center,
-                ) { Text(label, color = textColor, style = MaterialTheme.typography.labelLarge) }
+                ) {
+                    Text(
+                        label,
+                        color = colors.onSurfaceVariant.copy(alpha = dimAlpha),
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
+
+        // Layer 2: Lifted physical pill thumb (solid primary, subtle rim & shadow when lifted)
+        Canvas(Modifier.fillMaxSize()) {
+            val radius = CornerRadius(lensRect.height / 2f, lensRect.height / 2f)
+            if (clampedLift > 0.01f) {
+                drawRoundRect(
+                    Color.Black.copy(alpha = (if (colors.isLight) 0.14f else 0.32f) * clampedLift.coerceAtMost(1f)),
+                    topLeft = lensRect.topLeft + Offset(0f, 3.5.dp.toPx() * clampedLift),
+                    size = lensRect.size,
+                    cornerRadius = radius,
+                )
+            } else if (colors.isLight) {
+                drawRoundRect(
+                    Color.Black.copy(alpha = 0.06f),
+                    topLeft = lensRect.topLeft + Offset(0f, 1.dp.toPx()),
+                    size = lensRect.size,
+                    cornerRadius = radius,
+                )
+            }
+            val fill = androidx.compose.ui.graphics.lerp(
+                colors.primary,
+                androidx.compose.ui.graphics.lerp(colors.primary, Color.White, if (colors.isLight) 0.08f else 0.15f),
+                clampedLift.coerceIn(0f, 1f),
+            )
+            drawRoundRect(
+                fill,
+                topLeft = lensRect.topLeft,
+                size = lensRect.size,
+                cornerRadius = radius,
+            )
+            if (clampedLift > 0.02f) {
+                drawRoundRect(
+                    Color.White.copy(alpha = 0.22f * clampedLift.coerceIn(0f, 1f)),
+                    topLeft = lensRect.topLeft,
+                    size = lensRect.size,
+                    cornerRadius = radius,
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx()),
+                )
+            }
+        }
+
+        // Layer 3: Selected-weight labels clipped INSIDE the live thumb pill
+        Row(
+            Modifier
+                .fillMaxSize()
+                .padding(4.dp)
+                .drawWithContent {
+                    val shift = Offset(-4.dp.toPx(), -4.dp.toPx())
+                    val localRect = lensRect.translate(shift)
+                    val path = Path().apply {
+                        addRoundRect(RoundRect(localRect, CornerRadius(localRect.height / 2f)))
+                    }
+                    clipPath(path) {
+                        this@drawWithContent.drawContent()
+                    }
+                }
+                .semantics { },
+        ) {
+            labels.forEach { label ->
+                Box(Modifier.weight(1f).fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        label,
+                        color = colors.onPrimary,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        updateLensPath()
     }
 }
 
@@ -290,19 +602,37 @@ internal fun SegmentedTabs(
 internal fun SectionTitle(text: String, modifier: Modifier = Modifier) {
     Text(
         text,
-        modifier.padding(start = 8.dp, top = 22.dp, bottom = 8.dp).semantics { heading() },
-        color = MaterialTheme.colorScheme.primary,
+        modifier.padding(start = 10.dp, top = 22.dp, bottom = 8.dp).semantics { heading() },
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
         style = MaterialTheme.typography.titleSmall,
     )
 }
 
-/** Items stacked with hairline gaps inside one rounded container, like modern system settings. */
+/**
+ * Inset-grouped card container modeled on iOS 27 / FlClash (`AppCorner.listGroup = 26.dp` continuous corners),
+ * with rows sharing one elevated surface rather than broken slab gaps.
+ */
 @Composable
 internal fun SettingsGroup(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    val colors = MaterialTheme.colorScheme
     Column(
-        modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier
+            .fillMaxWidth()
+            .clip(SquircleShape(PrismCorner.ListGroup))
+            .background(colors.groupContainer),
+        verticalArrangement = Arrangement.spacedBy(0.dp),
         content = content,
+    )
+}
+
+@Composable
+internal fun SettingsGroupDivider(insetStart: Dp = 72.dp) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = insetStart, end = 16.dp)
+            .height(0.7.dp)
+            .background(MaterialTheme.colorScheme.hairlineDivider),
     )
 }
 
@@ -315,42 +645,51 @@ internal fun SettingsRow(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     tint: Color = MaterialTheme.colorScheme.primary,
+    showDivider: Boolean = false,
     subtitleContent: (@Composable () -> Unit)? = null,
     trailing: (@Composable RowScope.() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val body: @Composable () -> Unit = {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 76.dp).padding(horizontal = 16.dp, vertical = 12.dp)
-                .alpha(if (enabled) 1f else 0.42f),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            GlyphBadge(glyph, tint)
-            Spacer(Modifier.width(16.dp))
-            Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (subtitleContent != null) {
-                    Box(Modifier.padding(top = 2.dp)) { subtitleContent() }
-                } else if (subtitle != null) {
-                    Text(
-                        subtitle, Modifier.padding(top = 2.dp), color = colors.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+        Column {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 68.dp)
+                    .padding(horizontal = 16.dp, vertical = 11.dp)
+                    .alpha(if (enabled) 1f else 0.42f),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                GlyphBadge(glyph, tint)
+                Spacer(Modifier.width(16.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (subtitleContent != null) {
+                        Box(Modifier.padding(top = 2.dp)) { subtitleContent() }
+                    } else if (subtitle != null) {
+                        Text(
+                            subtitle, Modifier.padding(top = 2.dp), color = colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+                if (trailing != null) {
+                    Spacer(Modifier.width(12.dp))
+                    trailing()
                 }
             }
-            if (trailing != null) {
-                Spacer(Modifier.width(12.dp))
-                trailing()
-            }
+            if (showDivider) SettingsGroupDivider()
         }
     }
     if (onClick != null) {
         Surface(
-            onClick = onClick, modifier = modifier, enabled = enabled,
-            color = colors.groupContainer, shape = RoundedCornerShape(4.dp),
+            onClick = onClick,
+            modifier = modifier,
+            enabled = enabled,
+            color = colors.groupContainer,
         ) { body() }
     } else {
-        Surface(modifier = modifier, color = colors.groupContainer, shape = RoundedCornerShape(4.dp)) { body() }
+        Surface(modifier = modifier, color = colors.groupContainer) { body() }
     }
 }
 
@@ -367,9 +706,10 @@ internal fun ConfirmDialog(
     extra: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
-    val accent = if (destructive) colors.error else colors.primary
+    val accent = if (destructive) colors.destructive else colors.primary
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.elasticPress(maxScale = 1.016f, pull = 3.dp),
         icon = { GlyphBadge(glyph, accent, size = 56.dp, iconSize = 28.dp) },
         title = { Text(title, textAlign = TextAlign.Center, style = MaterialTheme.typography.headlineSmall) },
         text = {
@@ -382,15 +722,27 @@ internal fun ConfirmDialog(
             Button(
                 onClick = onConfirm,
                 enabled = confirmEnabled,
+                modifier = Modifier.height(44.dp),
+                shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = accent,
-                    contentColor = if (destructive) colors.onError else colors.onPrimary,
+                    contentColor = Color.White,
                 ),
             ) { Text(confirm) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-        shape = RoundedCornerShape(30.dp),
-        containerColor = colors.surfaceContainerHigh,
+        dismissButton = {
+            FilledTonalButton(
+                onClick = onDismiss,
+                modifier = Modifier.height(44.dp),
+                shape = CircleShape,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = colors.surfaceContainerHighest,
+                    contentColor = colors.onSurface,
+                ),
+            ) { Text("取消") }
+        },
+        shape = SquircleShape(PrismCorner.Alert),
+        containerColor = colors.floatingContainer,
     )
 }
 
@@ -411,7 +763,7 @@ internal fun BusyPill(busy: String?, progress: Float?, modifier: Modifier = Modi
             shape = CircleShape,
             color = colors.inverseSurface,
             contentColor = colors.inverseOnSurface,
-            shadowElevation = 10.dp,
+            shadowElevation = 12.dp,
         ) {
             Row(
                 Modifier.padding(start = 12.dp, end = 20.dp, top = 10.dp, bottom = 10.dp),
@@ -445,16 +797,21 @@ internal fun BusyPill(busy: String?, progress: Float?, modifier: Modifier = Modi
     }
 }
 
-/** Snackbar drawn in the same pill language as the rest of the app. */
+/** Floating squircle notification banner drawn in the app's floating surface language. */
 @Composable
 internal fun MessageSnackbar(data: SnackbarData) {
     val colors = MaterialTheme.colorScheme
+    val shape = SquircleShape(20.dp)
     Surface(
-        modifier = Modifier.padding(horizontal = 12.dp).widthIn(max = 560.dp),
-        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier
+            .padding(horizontal = 12.dp)
+            .widthIn(max = 560.dp)
+            .elasticPress(maxScale = 1.02f, pull = 2.dp)
+            .border(0.8.dp, colors.inverseOnSurface.copy(alpha = 0.10f), shape),
+        shape = shape,
         color = colors.inverseSurface,
         contentColor = colors.inverseOnSurface,
-        shadowElevation = 6.dp,
+        shadowElevation = 8.dp,
     ) {
         Row(
             Modifier.heightIn(min = 52.dp).padding(start = 18.dp, end = 6.dp),

@@ -1,5 +1,8 @@
 package com.mediacompact.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
@@ -19,6 +22,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateDp
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.exponentialDecay
@@ -34,6 +38,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -46,6 +51,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -63,17 +69,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
@@ -84,6 +91,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -137,6 +145,7 @@ import androidx.media3.datasource.DataSpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.EOFException
 import java.text.DateFormat
@@ -177,6 +186,10 @@ internal fun SharedTransitionScope.MediaViewer(
     onRemove: (MediaEntry) -> Unit,
     onExport: (MediaEntry) -> Unit,
     onEditTags: (MediaEntry) -> Unit,
+    onRename: ((MediaEntry) -> Unit)? = null,
+    onShare: ((MediaEntry) -> Unit)? = null,
+    onOpenLink: ((String) -> Unit)? = null,
+    onPlayAsAudio: ((MediaEntry, Long, Float) -> Unit)? = null,
 ) {
     val last = remember { arrayOfNulls<MediaEntry>(1) }
     if (opened != null) last[0] = opened
@@ -204,6 +217,8 @@ internal fun SharedTransitionScope.MediaViewer(
     var backDragging by remember { mutableStateOf(false) }
     val zooms = remember { HashMap<String, ZoomState>() }
     fun zoomOf(id: String) = zooms.getOrPut(id) { ZoomState() }
+    val rotations = remember { mutableStateMapOf<String, Int>() }
+    var slideshowSec by remember { mutableIntStateOf(0) }
     val openedState = rememberUpdatedState(opened)
     val openAction = rememberUpdatedState(onOpen)
     val closeAction = rememberUpdatedState(onClose)
@@ -270,6 +285,16 @@ internal fun SharedTransitionScope.MediaViewer(
     }
     val pageScale: () -> Float = remember { { dismiss.scale * (1f - 0.12f * backAnimated.value) } }
     val playerActive = playingId == shown.id && entered
+    LaunchedEffect(playerActive, closing) {
+        if ((playerActive || closing) && slideshowSec > 0) slideshowSec = 0
+    }
+    LaunchedEffect(slideshowSec, pager.settledPage, playerActive, zoomed, dismiss.dragging, pages.size) {
+        if (slideshowSec > 0 && !playerActive && !zoomed && !dismiss.dragging && pages.size > 1) {
+            delay(slideshowSec * 1_000L)
+            val nextPage = (pager.currentPage + 1) % pages.size
+            pager.animateScrollToPage(nextPage, animationSpec = spring(dampingRatio = 0.9f, stiffness = 280f))
+        }
+    }
     // The backdrop fade drives the system bars too, so their colours flip when the screen is half dark, not before.
     val shade = transition.animateFloat(
         transitionSpec = { tween(if (targetState == EnterExitState.Visible) 260 else 320, easing = Motion.Standard) },
@@ -325,6 +350,7 @@ internal fun SharedTransitionScope.MediaViewer(
                 sharedKey = sharedKey(tileKey(section, entry.id)),
                 entered = entered,
                 zoom = zoomOf(entry.id),
+                rotationDegrees = rotations[entry.id] ?: 0,
                 dismiss = dismiss,
                 offset = pageOffset,
                 scale = pageScale,
@@ -357,6 +383,9 @@ internal fun SharedTransitionScope.MediaViewer(
                         onRemove = { onRemove(entry) },
                         onExport = { onExport(entry) },
                         onEditTags = { onEditTags(entry) },
+                        onRename = onRename?.let { action -> { action(entry) } },
+                        onShare = onShare?.let { action -> { action(entry) } },
+                        onPlayAsAudio = onPlayAsAudio?.let { action -> { posMs, spd -> action(entry, posMs, spd) } },
                         poster = poster,
                     )
                 },
@@ -377,14 +406,55 @@ internal fun SharedTransitionScope.MediaViewer(
         ) {
             ViewerTopBar(
                 entry = shown,
+                pageIndex = pager.currentPage,
+                pageCount = pages.size,
+                slideshowSec = slideshowSec,
+                onSlideshowChange = { sec ->
+                    slideshowSec = sec
+                    if (sec > 0) chrome = false
+                },
+                onRotate = if (!shown.video) {
+                    {
+                        haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                        rotations[shown.id] = ((rotations[shown.id] ?: 0) + 90) % 360
+                    }
+                } else null,
                 onBack = { closeAction.value() },
                 onMark = { mark(shown) },
                 onEditTags = { onEditTags(shown) },
+                onRename = onRename?.let { action -> { action(shown) } },
+                onShare = onShare?.let { action -> { action(shown) } },
                 onMove = { onMove(shown) },
                 onExport = { onExport(shown) },
                 onRemove = { onRemove(shown) },
                 onDetails = { detailsFor = shown },
             )
+        }
+        AnimatedVisibility(
+            visible = slideshowSec > 0 && !showChrome && !closing,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .padding(top = 12.dp, end = 14.dp),
+            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.86f),
+            exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.86f),
+            label = "slideshowPill",
+        ) {
+            Surface(
+                onClick = {
+                    slideshowSec = 0
+                    chrome = true
+                },
+                color = Color.Black.copy(alpha = 0.56f),
+                contentColor = Color.White,
+                shape = CircleShape,
+            ) {
+                Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Mark(Glyph.Slideshow, Color(0xFFB5C3FF), 15.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("幻灯片 ${slideshowSec}s", style = MaterialTheme.typography.labelMedium)
+                }
+            }
         }
         AnimatedVisibility(
             visible = showChrome,
@@ -395,9 +465,20 @@ internal fun SharedTransitionScope.MediaViewer(
         ) {
             ViewerBottomBar(
                 entry = shown,
+                pages = pages,
+                currentPage = pager.currentPage,
+                model = model,
                 busy = busy,
+                onSelectPage = { idx ->
+                    if (idx != pager.currentPage && idx in pages.indices) {
+                        haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
+                        scope.launch { pager.animateScrollToPage(idx) }
+                    }
+                },
+                onOpenLink = onOpenLink,
                 onMark = { mark(shown) },
                 onEditTags = { onEditTags(shown) },
+                onShare = onShare?.let { action -> { action(shown) } },
                 onDetails = { detailsFor = shown },
                 onExport = { onExport(shown) },
                 onRemove = { onRemove(shown) },
@@ -427,6 +508,7 @@ private fun SharedTransitionScope.ViewerPage(
     sharedKey: String,
     entered: Boolean,
     zoom: ZoomState,
+    rotationDegrees: Int,
     dismiss: DismissState,
     offset: () -> Offset,
     scale: () -> Float,
@@ -457,6 +539,11 @@ private fun SharedTransitionScope.ViewerPage(
     val corner by visibility.transition.animateDp(
         transitionSpec = { spring(stiffness = 320f) }, label = "pageCorner",
     ) { if (it == EnterExitState.Visible) 0.dp else 12.dp }
+    val animatedRotation by animateFloatAsState(
+        rotationDegrees.toFloat(),
+        spring(dampingRatio = 0.78f, stiffness = 420f),
+        label = "viewerPageRotation",
+    )
 
     Box(
         Modifier.fillMaxSize()
@@ -490,8 +577,9 @@ private fun SharedTransitionScope.ViewerPage(
                     scaleY = zoom.scale
                     translationX = zoom.offset.x
                     translationY = zoom.offset.y
+                    rotationZ = animatedRotation
                 }
-                .clip(RoundedCornerShape(corner)),
+                .clip(SquircleShape(corner)),
         ) {
             if (thumbImage != null) Image(thumbImage, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             if (sharpImage != null) Image(sharpImage, entry.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -824,18 +912,26 @@ private fun PlayButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
 @Composable
 private fun ViewerTopBar(
     entry: MediaEntry,
+    pageIndex: Int,
+    pageCount: Int,
+    slideshowSec: Int,
+    onSlideshowChange: (Int) -> Unit,
+    onRotate: (() -> Unit)?,
     onBack: () -> Unit,
     onMark: () -> Unit,
     onEditTags: () -> Unit,
+    onRename: (() -> Unit)?,
+    onShare: (() -> Unit)?,
     onMove: () -> Unit,
     onExport: () -> Unit,
     onRemove: () -> Unit,
     onDetails: () -> Unit,
 ) {
     val context = LocalContext.current
+    var slideshowMenu by remember { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth()
-            .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.6f), Color.Black.copy(alpha = 0.22f), Color.Transparent)))
+            .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.65f), Color.Black.copy(alpha = 0.24f), Color.Transparent)))
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 24.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -850,16 +946,71 @@ private fun ViewerTopBar(
                 TagLine(entry.tags, Color(0xFFD5DCFF))
             } else {
                 val detail = buildString {
+                    if (pageCount > 1) append("${pageIndex + 1} / $pageCount · ")
                     if (entry.video && entry.duration > 0) append(durationLabel(entry.duration)).append(" · ")
                     append(Formatter.formatShortFileSize(context, entry.bytes))
                 }
-                Text(detail, color = Color.White.copy(alpha = 0.72f), style = MaterialTheme.typography.labelMedium)
+                Text(
+                    detail,
+                    color = Color.White.copy(alpha = 0.72f),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                )
+            }
+        }
+        if (onRotate != null) {
+            IconAction(Glyph.Rotate, "旋转图片", onRotate, tint = Color.White, size = 44.dp, iconSize = 21.dp)
+        }
+        if (pageCount > 1 && !entry.video) {
+            Box {
+                IconAction(
+                    Glyph.Slideshow,
+                    "幻灯片联播",
+                    { slideshowMenu = true },
+                    tint = if (slideshowSec > 0) Color(0xFFB5C3FF) else Color.White,
+                    size = 44.dp,
+                    iconSize = 21.dp,
+                )
+                val slideEntries = buildList {
+                    add(PopupEntry.Header("幻灯片自动切换"))
+                    listOf(3, 5, 8).forEach { sec ->
+                        add(
+                            PopupEntry.Item(
+                                label = "每 $sec 秒切换一张",
+                                glyph = Glyph.Slideshow,
+                                selected = slideshowSec == sec,
+                                onClick = { onSlideshowChange(sec) },
+                            ),
+                        )
+                    }
+                    if (slideshowSec > 0) {
+                        add(PopupEntry.Divider)
+                        add(
+                            PopupEntry.Item(
+                                label = "停止幻灯片",
+                                glyph = Glyph.Close,
+                                destructive = true,
+                                onClick = { onSlideshowChange(0) },
+                            ),
+                        )
+                    }
+                }
+                AnchoredPopupMenu(slideshowMenu, { slideshowMenu = false }, slideEntries, darkThemeOverride = true)
             }
         }
         if (entry.local) {
             IconAction(Glyph.Info, "详细信息", onDetails, tint = Color.White)
         } else {
-            MediaActions(entry, onMark, onEditTags, onMove, onExport, onRemove, onDetails = onDetails)
+            MediaActions(
+                entry = entry,
+                onMark = onMark,
+                onEditTags = onEditTags,
+                onMove = onMove,
+                onExport = onExport,
+                onRemove = onRemove,
+                onDetails = onDetails,
+                onRename = onRename,
+                onShare = onShare,
+            )
         }
     }
 }
@@ -867,31 +1018,147 @@ private fun ViewerTopBar(
 @Composable
 private fun ViewerBottomBar(
     entry: MediaEntry,
+    pages: List<MediaEntry>,
+    currentPage: Int,
+    model: LibraryViewModel,
     busy: Boolean,
+    onSelectPage: (Int) -> Unit,
+    onOpenLink: ((String) -> Unit)?,
     onMark: () -> Unit,
     onEditTags: () -> Unit,
+    onShare: (() -> Unit)?,
     onDetails: () -> Unit,
     onExport: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    Row(
+    Column(
         Modifier.fillMaxWidth()
-            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.3f), Color.Black.copy(alpha = 0.62f))))
+            .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.42f), Color.Black.copy(alpha = 0.78f))))
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-            .padding(top = 32.dp, bottom = 6.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
+            .padding(top = 24.dp, bottom = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (entry.local) {
-            ViewerAction(Glyph.Info, "详情", onDetails)
-        } else {
-            ViewerAction(
-                if (entry.marked) Glyph.HeartFilled else Glyph.Heart, if (entry.marked) "已收藏" else "收藏", onMark,
-                tint = if (entry.marked) FavoriteRed else Color.White,
+        val link = entry.link
+        if (link != null && onOpenLink != null) {
+            Surface(
+                onClick = { onOpenLink(link) },
+                color = Color.White.copy(alpha = 0.16f),
+                contentColor = Color.White,
+                shape = CircleShape,
+                modifier = Modifier
+                    .padding(bottom = 10.dp)
+                    .elasticPress(maxScale = 1.05f, pull = 2.dp),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Mark(Glyph.Link, Color(0xFFB5C3FF), 15.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text(linkTitle(link), style = MaterialTheme.typography.labelLarge)
+                    Spacer(Modifier.width(4.dp))
+                    Mark(Glyph.External, Color.White.copy(alpha = 0.7f), 14.dp)
+                }
+            }
+        }
+        if (pages.size > 1) {
+            ViewerFilmstrip(
+                pages = pages,
+                currentIndex = currentPage,
+                model = model,
+                onSelect = onSelectPage,
             )
-            ViewerAction(Glyph.Tag, "标签", onEditTags)
-            ViewerAction(Glyph.Info, "详情", onDetails)
-            ViewerAction(Glyph.Export, "导出", onExport, enabled = !busy)
-            ViewerAction(Glyph.Trash, "删除", onRemove)
+            Spacer(Modifier.height(8.dp))
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+        ) {
+            if (entry.local) {
+                if (onShare != null) ViewerAction(Glyph.Share, "分享", onShare)
+                ViewerAction(Glyph.Info, "详情", onDetails)
+            } else {
+                ViewerAction(
+                    if (entry.marked) Glyph.HeartFilled else Glyph.Heart,
+                    if (entry.marked) "已收藏" else "收藏",
+                    onMark,
+                    tint = if (entry.marked) FavoriteRed else Color.White,
+                )
+                ViewerAction(Glyph.Tag, "标签", onEditTags)
+                if (onShare != null) ViewerAction(Glyph.Share, "分享", onShare)
+                ViewerAction(Glyph.Info, "详情", onDetails)
+                ViewerAction(Glyph.Export, "导出", onExport, enabled = !busy)
+                ViewerAction(Glyph.Trash, "删除", onRemove)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ViewerFilmstrip(
+    pages: List<MediaEntry>,
+    currentIndex: Int,
+    model: LibraryViewModel,
+    onSelect: (Int) -> Unit,
+) {
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = (currentIndex - 3).coerceAtLeast(0))
+    LaunchedEffect(currentIndex) {
+        val visible = listState.layoutInfo.visibleItemsInfo
+        val target = (currentIndex - (visible.size / 2).coerceAtLeast(2)).coerceAtLeast(0)
+        if (visible.none { it.index == currentIndex } || abs((visible.firstOrNull()?.index ?: 0) - target) > 1) {
+            listState.animateScrollToItem(target)
+        }
+    }
+    LazyRow(
+        state = listState,
+        contentPadding = PaddingValues(horizontal = 20.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().height(44.dp),
+    ) {
+        itemsIndexed(pages, key = { _, item -> item.id }) { idx, item ->
+            val active = idx == currentIndex
+            val width by animateDpAsState(
+                if (active) 44.dp else 28.dp,
+                spring(dampingRatio = 0.76f, stiffness = 520f),
+                label = "filmstripW",
+            )
+            val height by animateDpAsState(
+                if (active) 40.dp else 34.dp,
+                spring(dampingRatio = 0.76f, stiffness = 520f),
+                label = "filmstripH",
+            )
+            val thumb by produceState(remember(item.id, item.cover) { model.cachedThumbnail(item) }, item.id, item.cover) {
+                if (value == null && item.previewable) value = model.thumbnail(item)
+            }
+            val shape = SquircleShape(9.dp)
+            Box(
+                Modifier
+                    .size(width = width, height = height)
+                    .graphicsLayer { alpha = if (active) 1f else 0.56f }
+                    .clip(shape)
+                    .background(Color.White.copy(alpha = 0.14f))
+                    .then(if (active) Modifier.border(1.8.dp, Color.White, shape) else Modifier)
+                    .clickable(role = Role.Button, onClickLabel = item.name) { onSelect(idx) },
+                contentAlignment = Alignment.Center,
+            ) {
+                val painted = remember(thumb) { thumb?.asImageBitmap() }
+                if (painted != null) {
+                    Image(painted, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                } else {
+                    Mark(if (item.video) Glyph.Video else Glyph.Image, Color.White.copy(alpha = 0.7f), 14.dp)
+                }
+                if (item.video) {
+                    Box(
+                        Modifier
+                            .size(16.dp)
+                            .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Mark(Glyph.Play, Color.White, 9.dp)
+                    }
+                }
+            }
         }
     }
 }
@@ -899,9 +1166,12 @@ private fun ViewerBottomBar(
 @Composable
 private fun ViewerAction(glyph: Glyph, label: String, onClick: () -> Unit, enabled: Boolean = true, tint: Color = Color.White) {
     Column(
-        Modifier.widthIn(min = 64.dp).clip(RoundedCornerShape(16.dp))
+        Modifier
+            .widthIn(min = 54.dp)
+            .elasticPress(enabled = enabled, maxScale = 1.1f, pull = 2.dp)
+            .clip(SquircleShape(14.dp))
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .padding(horizontal = 6.dp, vertical = 6.dp)
             .alpha(if (enabled) 1f else 0.4f),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -912,8 +1182,8 @@ private fun ViewerAction(glyph: Glyph, label: String, onClick: () -> Unit, enabl
                     (scaleOut(tween(100), targetScale = 0.5f) + fadeOut(tween(100)))
             },
             label = "viewerActionIcon",
-        ) { Mark(it, tint, 24.dp) }
-        Spacer(Modifier.height(4.dp))
+        ) { Mark(it, tint, 23.dp) }
+        Spacer(Modifier.height(3.dp))
         Text(label, color = Color.White, style = MaterialTheme.typography.labelMedium)
     }
 }
@@ -923,6 +1193,7 @@ private fun ViewerAction(glyph: Glyph, label: String, onClick: () -> Unit, enabl
 private fun DetailsSheet(entry: MediaEntry, model: LibraryViewModel, onDismiss: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
+    val clipboard = remember { context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
     val details by produceState<MediaDetails?>(null, entry.id) { value = model.details(entry) }
     val kind = when {
         entry.video -> "视频"
@@ -930,39 +1201,83 @@ private fun DetailsSheet(entry: MediaEntry, model: LibraryViewModel, onDismiss: 
         else -> "图片"
     }
     val size = Formatter.formatFileSize(context, entry.bytes)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(), containerColor = colors.surfaceContainerLow) {
+
+    fun copyText(label: String, text: String) {
+        clipboard?.setPrimaryClip(ClipData.newPlainText(label, text))
+        model.notify("已复制$label")
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(),
+        shape = SquircleShape(topStart = 30.dp, topEnd = 30.dp, bottomEnd = 0.dp, bottomStart = 0.dp),
+        containerColor = colors.surfaceContainerLow,
+    ) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 20.dp, end = 20.dp, bottom = 20.dp)) {
-            Text(entry.name, Modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    entry.name,
+                    Modifier.weight(1f).padding(horizontal = 4.dp),
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                IconAction(Glyph.Copy, "复制文件名", { copyText("文件名", entry.name) }, tint = colors.onSurfaceVariant, size = 40.dp, iconSize = 18.dp)
+            }
             Text(
                 "$kind · $size", Modifier.padding(start = 4.dp, top = 4.dp, bottom = 16.dp),
                 color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
             )
             SettingsGroup {
                 DetailRow(Glyph.Info, "类型", entry.mime)
+                SettingsGroupDivider(insetStart = 50.dp)
                 DetailRow(Glyph.Storage, "大小", size)
                 details?.let { info ->
-                    if (info.width != null && info.height != null) DetailRow(Glyph.Display, "尺寸", "${info.width} × ${info.height}")
-                    if (info.bitrate != null && info.bitrate > 0) DetailRow(Glyph.Speed, "码率", "${info.bitrate / 1000} kbps")
+                    if (info.width != null && info.height != null) {
+                        SettingsGroupDivider(insetStart = 50.dp)
+                        val dims = "${info.width} × ${info.height}"
+                        DetailRow(Glyph.Display, "尺寸", dims, onCopy = { copyText("尺寸", dims) })
+                    }
+                    if (info.bitrate != null && info.bitrate > 0) {
+                        SettingsGroupDivider(insetStart = 50.dp)
+                        DetailRow(Glyph.Speed, "码率", "${info.bitrate / 1000} kbps")
+                    }
                 }
-                if (entry.duration > 0) DetailRow(Glyph.Play, "时长", durationLabel(entry.duration))
+                if (entry.duration > 0) {
+                    SettingsGroupDivider(insetStart = 50.dp)
+                    DetailRow(Glyph.Play, "时长", durationLabel(entry.duration))
+                }
                 if (entry.imported > 0) {
+                    SettingsGroupDivider(insetStart = 50.dp)
                     DetailRow(
                         Glyph.Restore, "导入时间",
                         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(entry.imported)),
                     )
                 }
                 entry.link?.let { link ->
-                    DetailRow(Glyph.Link, "链接", link, onClick = {
-                        runCatching {
-                            context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link)))
-                        }
-                    })
+                    SettingsGroupDivider(insetStart = 50.dp)
+                    DetailRow(
+                        Glyph.Link,
+                        "链接",
+                        link,
+                        onClick = {
+                            runCatching {
+                                context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link)))
+                            }
+                        },
+                        onCopy = { copyText("链接", link) },
+                    )
                 }
-                if (entry.video && entry.covers.isNotEmpty()) DetailRow(Glyph.Stack, "封面", "${entry.covers.size} 张")
+                if (entry.video && entry.covers.isNotEmpty()) {
+                    SettingsGroupDivider(insetStart = 50.dp)
+                    DetailRow(Glyph.Stack, "封面", "${entry.covers.size} 张")
+                }
+                SettingsGroupDivider(insetStart = 50.dp)
                 if (entry.local) {
                     DetailRow(Glyph.Folder, "位置", "本机文件，未加入媒体库")
                 } else {
                     DetailRow(Glyph.Tag, "标签", entry.tags.joinToString("、") { it.name }.ifEmpty { "无" })
+                    SettingsGroupDivider(insetStart = 50.dp)
                     DetailRow(if (entry.marked) Glyph.HeartFilled else Glyph.Heart, "收藏", if (entry.marked) "已收藏" else "未收藏")
                 }
             }
@@ -971,12 +1286,18 @@ private fun DetailsSheet(entry: MediaEntry, model: LibraryViewModel, onDismiss: 
 }
 
 @Composable
-private fun DetailRow(glyph: Glyph, label: String, value: String, onClick: (() -> Unit)? = null) {
+private fun DetailRow(
+    glyph: Glyph,
+    label: String,
+    value: String,
+    onClick: (() -> Unit)? = null,
+    onCopy: (() -> Unit)? = null,
+) {
     val colors = MaterialTheme.colorScheme
     Row(
         Modifier.fillMaxWidth().background(colors.groupContainer)
             .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
+            .padding(start = 16.dp, end = if (onCopy != null) 6.dp else 16.dp, top = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Mark(glyph, colors.primary, 20.dp)
@@ -986,6 +1307,9 @@ private fun DetailRow(glyph: Glyph, label: String, value: String, onClick: (() -
             value, Modifier.weight(1f), color = if (onClick != null) colors.primary else Color.Unspecified,
             style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis,
         )
+        if (onCopy != null) {
+            IconAction(Glyph.Copy, "复制$label", onCopy, tint = colors.onSurfaceVariant, size = 36.dp, iconSize = 17.dp)
+        }
     }
 }
 
@@ -1031,40 +1355,83 @@ internal fun MediaActions(
     onRemove: () -> Unit,
     onMenuChange: (Boolean) -> Unit = {},
     onDetails: (() -> Unit)? = null,
+    onRename: (() -> Unit)? = null,
+    onShare: (() -> Unit)? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    val colors = MaterialTheme.colorScheme
     fun setMenu(visible: Boolean) {
         expanded = visible
         onMenuChange(visible)
     }
     Box {
         IconAction(Glyph.More, "媒体操作", { setMenu(true) }, tint = Color.White)
-        DropdownMenu(
-            expanded, { setMenu(false) },
-            shape = RoundedCornerShape(18.dp),
-            containerColor = colors.surfaceContainerHigh,
-        ) {
-            @Composable
-            fun item(glyph: Glyph, label: String, destructive: Boolean = false, action: () -> Unit) {
-                val tint = if (destructive) colors.error else colors.onSurface
-                DropdownMenuItem(
-                    text = { Text(label, color = tint) },
-                    leadingIcon = { Mark(glyph, if (destructive) colors.error else colors.onSurfaceVariant, 21.dp) },
-                    onClick = {
-                        setMenu(false)
-                        action()
-                    },
+        val entries = buildList {
+            add(
+                PopupEntry.Item(
+                    label = if (entry.marked) "取消收藏" else "收藏",
+                    glyph = if (entry.marked) Glyph.HeartFilled else Glyph.Heart,
+                    onClick = onMark,
+                ),
+            )
+            add(
+                PopupEntry.Item(
+                    label = "收藏、标签与链接",
+                    glyph = Glyph.Tag,
+                    onClick = onEditTags,
+                ),
+            )
+            if (onRename != null && !entry.local) {
+                add(
+                    PopupEntry.Item(
+                        label = "重命名文件",
+                        glyph = Glyph.Edit,
+                        onClick = onRename,
+                    ),
                 )
             }
-            item(if (entry.marked) Glyph.HeartFilled else Glyph.Heart, if (entry.marked) "取消收藏" else "收藏", action = onMark)
-            item(Glyph.Tag, "收藏与标签", action = onEditTags)
-            item(Glyph.Folder, "移出原件", action = onMove)
-            item(Glyph.Export, "导出原件", action = onExport)
-            if (onDetails != null) item(Glyph.Info, "详细信息", action = onDetails)
-            HorizontalDivider(Modifier.padding(vertical = 4.dp), color = colors.outlineVariant)
-            item(Glyph.Trash, "从媒体库删除", destructive = true, action = onRemove)
+            if (onShare != null) {
+                add(
+                    PopupEntry.Item(
+                        label = "分享媒体",
+                        glyph = Glyph.Share,
+                        onClick = onShare,
+                    ),
+                )
+            }
+            add(
+                PopupEntry.Item(
+                    label = "导出原件",
+                    glyph = Glyph.Export,
+                    onClick = onExport,
+                ),
+            )
+            add(
+                PopupEntry.Item(
+                    label = "移出本机原件",
+                    glyph = Glyph.Folder,
+                    onClick = onMove,
+                ),
+            )
+            if (onDetails != null) {
+                add(
+                    PopupEntry.Item(
+                        label = "详细信息",
+                        glyph = Glyph.Info,
+                        onClick = onDetails,
+                    ),
+                )
+            }
+            add(PopupEntry.Divider)
+            add(
+                PopupEntry.Item(
+                    label = "从媒体库删除",
+                    glyph = Glyph.Trash,
+                    destructive = true,
+                    onClick = onRemove,
+                ),
+            )
         }
+        AnchoredPopupMenu(expanded, { setMenu(false) }, entries, darkThemeOverride = true)
     }
 }
 

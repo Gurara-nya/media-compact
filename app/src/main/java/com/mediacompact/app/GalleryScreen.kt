@@ -26,6 +26,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -78,8 +79,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -117,6 +116,7 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -154,10 +154,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
 
 private const val MinColumns = 2
-
-private enum class HeaderMode { Browse, Search, Select }
 
 private enum class GridGesture { Released, Scrolled, Pinch }
 
@@ -275,6 +277,11 @@ internal fun Gallery(
     onAdd: () -> Unit,
     onDelete: (List<MediaEntry>) -> Unit,
     onMoveSources: (List<String>) -> Unit,
+    onShare: (List<MediaEntry>) -> Unit,
+    onBatchExport: (List<MediaEntry>) -> Unit,
+    onBatchRename: (List<MediaEntry>) -> Unit,
+    onPlaySelection: (List<MediaEntry>) -> Unit,
+    onRandom: () -> Unit,
     onLock: (Offset) -> Unit,
     onPlayAudio: (MediaEntry, List<MediaEntry>?) -> Unit,
     onPeek: (MediaEntry, String?, Rect?) -> Unit,
@@ -283,6 +290,7 @@ internal fun Gallery(
     playing: Boolean,
     miniPlayer: Boolean,
 ) {
+    val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
@@ -374,16 +382,30 @@ internal fun Gallery(
             header = header,
             elevated = scrolled,
             selection = selection,
+            selectedEntries = selectedEntries,
             searching = searching,
             onSearchingChange = onSearchingChange,
             onClearSelection = { onSelectionChange(emptySet()) },
+            onInvertSelection = {
+                val all = state.items.mapTo(LinkedHashSet()) { it.id }
+                haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+                onSelectionChange(all - selection)
+            },
             onSelectAll = {
                 val all = state.items.mapTo(LinkedHashSet()) { it.id }
                 haptics.performHapticFeedback(HapticFeedbackType.Confirm)
                 onSelectionChange(if (selection.containsAll(all)) emptySet() else all)
             },
+            onShare = { onShare(selectedEntries) },
+            onBatchExport = { onBatchExport(selectedEntries) },
+            onBatchRename = { onBatchRename(selectedEntries) },
+            onPlaySelection = {
+                onPlaySelection(selectedEntries)
+                onSelectionChange(emptySet())
+            },
             onMove = { onMoveSources(selectedEntries.map { it.id }) },
             onDelete = { onDelete(selectedEntries) },
+            onRandom = onRandom,
             onSettings = onSettings,
             onLock = onLock,
             onRenameTag = { naming = TagNaming.Rename(it) },
@@ -410,7 +432,8 @@ internal fun Gallery(
                 else -> 7.dp
             }
             val navigationBottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
-            val filtered = state.query.isNotBlank() || state.filter != MediaFilter.All || state.selectedTag != null
+            val filtered = state.query.isNotBlank() || state.filter != MediaFilter.All || state.selectedTag != null ||
+                state.inProgressOnly || state.withLinkOnly || state.untaggedOnly
             val phase = when {
                 state.loadFailed && state.items.isEmpty() -> GalleryPhase.Failed
                 state.loading && state.items.isEmpty() -> GalleryPhase.Loading
@@ -456,16 +479,16 @@ internal fun Gallery(
                     ) { FilledTonalButton(onClick = { model.refresh() }) { Text("重试") } }
                     GalleryPhase.Loading -> SkeletonGrid(count, corner, spacing)
                     GalleryPhase.NoMatch -> {
-                        val noFavorites = state.filter.favorites && state.query.isBlank() && state.selectedTag == null
+                        val noFavorites = state.filter.favorites && state.query.isBlank() && state.selectedTag == null &&
+                            !state.inProgressOnly && !state.withLinkOnly && !state.untaggedOnly
                         GalleryMessage(
                             glyph = if (noFavorites) Glyph.Heart else Glyph.Search,
                             title = if (noFavorites) "还没有收藏" else "没有匹配的媒体",
                             detail = if (noFavorites) "预览时点按爱心，或多选后点「收藏」，喜欢的内容会集中在这里。" else "试试其他关键词或筛选条件。",
                         ) {
                             FilledTonalButton(onClick = {
-                                if (state.query.isNotEmpty()) model.query("")
-                                if (state.filter != MediaFilter.All) model.filter(MediaFilter.All)
-                                if (state.selectedTag != null) model.filterTag(null)
+                                if (searching) onSearchingChange(false)
+                                model.clearAllFilters()
                             }) { Text(if (noFavorites) "查看全部" else "清除筛选") }
                         }
                     }
@@ -511,96 +534,123 @@ internal fun Gallery(
                                 onPeek = { onPeek(entry, cell.section, registry.boundsOf(cell.key)) },
                             )
                         }
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(count),
-                            state = grid,
-                            modifier = Modifier.fillMaxSize()
-                                .onPlaced { registry.grid = it }
-                                .galleryGestures(
-                                    grid = grid,
-                                    registry = registry,
-                                    tiles = { currentTiles },
-                                    selection = { currentSelection },
-                                    onSelection = onSelectionChange,
-                                    columns = { currentCount },
-                                    maxColumns = maxColumns,
-                                    onColumns = onColumnsChange,
-                                    onPinch = { scale ->
-                                        pinching = true
-                                        pinchScale = scale
-                                    },
-                                    onPinchEnd = {
-                                        scope.launch {
-                                            animate(pinchScale, 1f, animationSpec = spring(dampingRatio = 0.8f, stiffness = 380f)) { value, _ ->
-                                                pinchScale = value
+                        val monthFormatter = remember { SimpleDateFormat("yyyy年M月", Locale.CHINA) }
+                        val totalLazyItems = if (state.grouped) sections.size + tiles.size else state.items.size
+                        Box(Modifier.fillMaxSize()) {
+                            LazyVerticalGrid(
+                                columns = GridCells.Fixed(count),
+                                state = grid,
+                                modifier = Modifier.fillMaxSize()
+                                    .onPlaced { registry.grid = it }
+                                    .galleryGestures(
+                                        grid = grid,
+                                        registry = registry,
+                                        tiles = { currentTiles },
+                                        selection = { currentSelection },
+                                        onSelection = onSelectionChange,
+                                        columns = { currentCount },
+                                        maxColumns = maxColumns,
+                                        onColumns = onColumnsChange,
+                                        onPinch = { scale ->
+                                            pinching = true
+                                            pinchScale = scale
+                                        },
+                                        onPinchEnd = {
+                                            scope.launch {
+                                                animate(pinchScale, 1f, animationSpec = spring(dampingRatio = 0.8f, stiffness = 380f)) { value, _ ->
+                                                    pinchScale = value
+                                                }
+                                                pinching = false
                                             }
-                                            pinching = false
-                                        }
+                                        },
+                                        onPeek = { cell -> onPeek(cell.entry, cell.section, registry.boundsOf(cell.key)) },
+                                        haptics = haptics,
+                                        scope = scope,
+                                    )
+                                    .graphicsLayer {
+                                        scaleX = pinchScale
+                                        scaleY = pinchScale
+                                        transformOrigin = TransformOrigin(0.5f, 0f)
                                     },
-                                    onPeek = { cell -> onPeek(cell.entry, cell.section, registry.boundsOf(cell.key)) },
-                                    haptics = haptics,
-                                    scope = scope,
-                                )
-                                .graphicsLayer {
-                                    scaleX = pinchScale
-                                    scaleY = pinchScale
-                                    transformOrigin = TransformOrigin(0.5f, 0f)
-                                },
-                            contentPadding = PaddingValues(
-                                start = 10.dp, end = 10.dp, top = 2.dp,
-                                bottom = navigationBottom + (if (selecting) 150.dp else 104.dp) + dock,
-                            ),
-                            horizontalArrangement = Arrangement.spacedBy(spacing),
-                            verticalArrangement = Arrangement.spacedBy(spacing),
-                        ) {
-                            if (state.grouped) {
-                                var shown = 0
-                                sections.forEach { section ->
-                                    val folded = section.key in state.collapsed
-                                    stickyHeader(key = "header:${section.key}", contentType = "header") {
-                                        SectionHeader(
-                                            section = section,
-                                            collapsed = folded,
-                                            selecting = selecting,
-                                            selected = section.items.count { it.id in selection },
-                                            registry = registry,
-                                            onToggle = { toggleSection(section.key) },
-                                            onSelectSection = {
-                                                val ids = section.items.map { it.id }
-                                                val all = selection.containsAll(ids)
-                                                haptics.performHapticFeedback(if (all) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
-                                                onSelectionChange(if (all) selection - ids.toSet() else selection + ids)
-                                            },
-                                            onFilter = {
-                                                if (section.tag != null) model.filterTag(section.tag) else model.filter(MediaFilter.Favorites)
-                                            },
-                                            onRename = section.tag?.let { tag -> { naming = TagNaming.Rename(tag) } },
-                                            onDeleteTag = section.tag?.let { tag -> { deletingTag = tag } },
-                                            modifier = Modifier.animateItem(fadeInSpec = tween(220), placementSpec = placement, fadeOutSpec = tween(160)),
-                                        )
+                                contentPadding = PaddingValues(
+                                    start = 10.dp, end = 10.dp, top = 2.dp,
+                                    bottom = navigationBottom + (if (selecting) 150.dp else 104.dp) + dock,
+                                ),
+                                horizontalArrangement = Arrangement.spacedBy(spacing),
+                                verticalArrangement = Arrangement.spacedBy(spacing),
+                            ) {
+                                if (state.grouped) {
+                                    var shown = 0
+                                    sections.forEach { section ->
+                                        val folded = section.key in state.collapsed
+                                        stickyHeader(key = "header:${section.key}", contentType = "header") {
+                                            SectionHeader(
+                                                section = section,
+                                                collapsed = folded,
+                                                selecting = selecting,
+                                                selected = section.items.count { it.id in selection },
+                                                registry = registry,
+                                                onToggle = { toggleSection(section.key) },
+                                                onSelectSection = {
+                                                    val ids = section.items.map { it.id }
+                                                    val all = selection.containsAll(ids)
+                                                    haptics.performHapticFeedback(if (all) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
+                                                    onSelectionChange(if (all) selection - ids.toSet() else selection + ids)
+                                                },
+                                                onFilter = {
+                                                    if (section.tag != null) model.filterTag(section.tag) else model.filter(MediaFilter.Favorites)
+                                                },
+                                                onRename = section.tag?.let { tag -> { naming = TagNaming.Rename(tag) } },
+                                                onDeleteTag = section.tag?.let { tag -> { deletingTag = tag } },
+                                                modifier = Modifier.animateItem(fadeInSpec = tween(220), placementSpec = placement, fadeOutSpec = tween(160)),
+                                            )
+                                        }
+                                        if (!folded) {
+                                            val first = shown
+                                            itemsIndexed(
+                                                section.items,
+                                                key = { _, item -> tileKey(section.key, item.id) },
+                                                contentType = { _, _ -> "media" },
+                                            ) { index, entry -> tile(GridTile(tileKey(section.key, entry.id), section.key, entry), first + index) }
+                                            shown += section.items.size
+                                        }
                                     }
-                                    if (!folded) {
-                                        val first = shown
-                                        itemsIndexed(
-                                            section.items,
-                                            key = { _, item -> tileKey(section.key, item.id) },
-                                            contentType = { _, _ -> "media" },
-                                        ) { index, entry -> tile(GridTile(tileKey(section.key, entry.id), section.key, entry), first + index) }
-                                        shown += section.items.size
+                                } else {
+                                    itemsIndexed(state.items, key = { _, item -> item.id }, contentType = { _, _ -> "media" }) { index, entry ->
+                                        tile(GridTile(entry.id, null, entry), index)
                                     }
-                                }
-                            } else {
-                                itemsIndexed(state.items, key = { _, item -> item.id }, contentType = { _, _ -> "media" }) { index, entry ->
-                                    tile(GridTile(entry.id, null, entry), index)
-                                }
-                                if (state.items.size < state.count) {
-                                    item(key = "more", span = { GridItemSpan(maxLineSpan) }) {
-                                        Box(Modifier.fillMaxWidth().height(72.dp), contentAlignment = Alignment.Center) {
-                                            LoadingIndicator(Modifier.size(40.dp))
+                                    if (state.items.size < state.count) {
+                                        item(key = "more", span = { GridItemSpan(maxLineSpan) }) {
+                                            Box(Modifier.fillMaxWidth().height(72.dp), contentAlignment = Alignment.Center) {
+                                                LoadingIndicator(Modifier.size(40.dp))
+                                            }
                                         }
                                     }
                                 }
                             }
+                            FloatingGridScrollbar(
+                                state = grid,
+                                totalItems = totalLazyItems,
+                                columns = count,
+                                topPadding = 8.dp,
+                                bottomPadding = navigationBottom + (if (selecting) 148.dp else 92.dp) + dock,
+                                hintForIndex = { idx ->
+                                    if (state.grouped) {
+                                        val owner = sections.lastOrNull { (headerIndex[it.key] ?: Int.MAX_VALUE) <= idx }
+                                        owner?.let { "${it.title} · ${it.items.size}" }
+                                    } else {
+                                        val item = state.items.getOrNull(idx)
+                                        when {
+                                            item == null -> null
+                                            state.sort == MediaSort.Largest -> Formatter.formatShortFileSize(context, item.bytes)
+                                            state.sort == MediaSort.Duration -> if (item.duration > 0) durationLabel(item.duration) else "无时长"
+                                            state.sort == MediaSort.Name -> item.name.take(8)
+                                            item.imported > 0 -> monthFormatter.format(Date(item.imported))
+                                            else -> "${idx + 1} / ${state.items.size}"
+                                        }
+                                    }
+                                },
+                            )
                         }
                     }
                 }
@@ -724,7 +774,7 @@ private fun SectionHeader(
             .padding(top = 6.dp, bottom = 4.dp),
     ) {
         Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            Modifier.fillMaxWidth().clip(SquircleShape(16.dp))
                 .combinedClickable(
                     onClickLabel = if (collapsed) "展开" else "收起",
                     onLongClickLabel = "更多操作",
@@ -785,46 +835,32 @@ private fun SectionHeader(
                 )
             }
         }
-        DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(18.dp), containerColor = colors.surfaceContainerHigh) {
+        val sectionActions = buildList {
             if (section.key != UntaggedSection) {
-                DropdownMenuItem(
-                    text = { Text(if (section.tag != null) "只看「${section.title}」" else "只看收藏") },
-                    leadingIcon = { Mark(Glyph.Search, colors.onSurfaceVariant, 20.dp) },
-                    onClick = {
-                        menu = false
-                        onFilter()
-                    },
+                add(
+                    PopupEntry.Item(
+                        label = if (section.tag != null) "只看「${section.title}」" else "只看收藏",
+                        glyph = Glyph.Search,
+                        onClick = onFilter,
+                    ),
                 )
             }
-            DropdownMenuItem(
-                text = { Text(if (collapsed) "展开" else "收起") },
-                leadingIcon = { Mark(Glyph.Sections, colors.onSurfaceVariant, 20.dp) },
-                onClick = {
-                    menu = false
-                    onToggle()
-                },
+            add(
+                PopupEntry.Item(
+                    label = if (collapsed) "展开分区" else "收起分区",
+                    glyph = Glyph.Sections,
+                    onClick = onToggle,
+                ),
             )
+            if (onRename != null || onDeleteTag != null) add(PopupEntry.Divider)
             if (onRename != null) {
-                DropdownMenuItem(
-                    text = { Text("重命名标签") },
-                    leadingIcon = { Mark(Glyph.Edit, colors.onSurfaceVariant, 20.dp) },
-                    onClick = {
-                        menu = false
-                        onRename()
-                    },
-                )
+                add(PopupEntry.Item(label = "重命名标签", glyph = Glyph.Edit, onClick = onRename))
             }
             if (onDeleteTag != null) {
-                DropdownMenuItem(
-                    text = { Text("删除标签", color = colors.error) },
-                    leadingIcon = { Mark(Glyph.Trash, colors.error, 20.dp) },
-                    onClick = {
-                        menu = false
-                        onDeleteTag()
-                    },
-                )
+                add(PopupEntry.Item(label = "删除标签", glyph = Glyph.Trash, destructive = true, onClick = onDeleteTag))
             }
         }
+        AnchoredPopupMenu(menu, { menu = false }, sectionActions)
     }
 }
 
@@ -836,38 +872,40 @@ private fun GalleryHeader(
     header: TopAppBarState,
     elevated: Boolean,
     selection: Set<String>,
+    selectedEntries: List<MediaEntry>,
     searching: Boolean,
     onSearchingChange: (Boolean) -> Unit,
     onClearSelection: () -> Unit,
+    onInvertSelection: () -> Unit,
     onSelectAll: () -> Unit,
+    onShare: () -> Unit,
+    onBatchExport: () -> Unit,
+    onBatchRename: () -> Unit,
+    onPlaySelection: () -> Unit,
     onMove: () -> Unit,
     onDelete: () -> Unit,
+    onRandom: () -> Unit,
     onSettings: () -> Unit,
     onLock: (Offset) -> Unit,
     onRenameTag: (MediaTag) -> Unit,
     onDeleteTag: (MediaTag) -> Unit,
 ) {
     val context = LocalContext.current
-    var lockCenter by remember { mutableStateOf(Offset.Unspecified) }
-    val mode = when {
-        selection.isNotEmpty() -> HeaderMode.Select
-        searching -> HeaderMode.Search
-        else -> HeaderMode.Browse
-    }
-    val selecting = mode == HeaderMode.Select
+    val selecting = selection.isNotEmpty()
     val title = if (selecting) "已选 ${selection.size} 项" else "媒体库"
+    val selectedBytes = remember(selectedEntries) { selectedEntries.sumOf { it.bytes } }
     // Selection keeps the header's height: only the title and the pinned actions change, so the grid never jumps
     // under a finger that is still dragging out a selection.
     CollapsingHeader(
         state = header,
         title = title,
         subtitle = if (selecting) {
-            "点按增减，长按拖动连选，下方一键加标签"
+            "${Formatter.formatShortFileSize(context, selectedBytes)} · 点按增减，长按拖动连选"
         } else {
             "${state.count} 项 · ${Formatter.formatShortFileSize(context, state.bytes)}"
         },
-        titleVisible = mode != HeaderMode.Search,
-        elevated = elevated || selecting,
+        titleVisible = !searching || selecting,
+        elevated = elevated || selecting || searching,
         hasNavigation = selecting,
         titleContent = {
             AnimatedContent(
@@ -881,37 +919,40 @@ private fun GalleryHeader(
         },
         pinned = {
             AnimatedContent(
-                targetState = mode,
+                targetState = selecting,
                 transitionSpec = {
-                    (fadeIn(tween(220, delayMillis = 60)) + slideInVertically(tween(260, easing = Motion.EmphasizedDecelerate)) { it / 4 }) togetherWith
+                    (fadeIn(tween(200, delayMillis = 40)) + slideInVertically(tween(240, easing = Motion.EmphasizedDecelerate)) { it / 4 }) togetherWith
                         fadeOut(tween(120))
                 },
                 contentAlignment = Alignment.CenterStart,
-                label = "headerMode",
-            ) { current ->
-                when (current) {
-                    HeaderMode.Browse -> Row(
-                        Modifier.fillMaxSize().padding(horizontal = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Spacer(Modifier.weight(1f))
-                        IconAction(Glyph.Search, "搜索文件名或标签", { onSearchingChange(true) })
-                        IconAction(
-                            Glyph.Lock, "锁定", { onLock(lockCenter) },
-                            modifier = Modifier.onGloballyPositioned { lockCenter = it.boundsInRoot().center },
-                        )
-                        IconAction(Glyph.Settings, "设置", onSettings)
-                    }
-                    HeaderMode.Search -> SearchBar(
+                label = "headerSelectSwitch",
+            ) { isSelecting ->
+                if (isSelecting) {
+                    SelectionBar(
+                        hasPlayable = selectedEntries.any { it.audio || it.video },
+                        hasVault = selectedEntries.any { !it.local },
+                        onClear = onClearSelection,
+                        onInvert = onInvertSelection,
+                        onSelectAll = onSelectAll,
+                        onShare = onShare,
+                        onBatchRename = onBatchRename,
+                        onBatchExport = onBatchExport,
+                        onPlaySelection = onPlaySelection,
+                        onMove = onMove,
+                        onDelete = onDelete,
+                    )
+                } else {
+                    BrowseOrSearchBar(
+                        searching = searching,
                         query = state.query,
                         results = state.count,
+                        hasItems = state.items.isNotEmpty(),
+                        onSearchingChange = onSearchingChange,
                         onQuery = model::query,
-                        onClose = {
-                            onSearchingChange(false)
-                            model.query("")
-                        },
+                        onRandom = onRandom,
+                        onLock = onLock,
+                        onSettings = onSettings,
                     )
-                    HeaderMode.Select -> SelectionBar(onClearSelection, onSelectAll, onMove, onDelete)
                 }
             }
         },
@@ -926,114 +967,339 @@ private fun GalleryHeader(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) { LabelFilters(state, model, onRenameTag, onDeleteTag) }
                     Spacer(Modifier.width(8.dp))
-                    SortChip(state.sort, model::sort)
+                    SortChip(
+                        sort = state.sort,
+                        reverseSort = state.reverseSort,
+                        onSort = { model.sort(it, reverse = false) },
+                        onToggleReverse = model::toggleSortDirection,
+                    )
                 }
             }
         },
     )
 }
 
+/**
+ * Unified browse & search pinned row ported from FlClash's `GooSurface` morphing search bar:
+ * tapping Search expands a capsule out of the search button across the bar while a circular `✕` cancel
+ * pill pinches off to the right through a liquid metaball neck (`gooPairPath`).
+ */
 @Composable
-private fun SearchBar(query: String, results: Int, onQuery: (String) -> Unit, onClose: () -> Unit) {
+private fun BrowseOrSearchBar(
+    searching: Boolean,
+    query: String,
+    results: Int,
+    hasItems: Boolean,
+    onSearchingChange: (Boolean) -> Unit,
+    onQuery: (String) -> Unit,
+    onRandom: () -> Unit,
+    onLock: (Offset) -> Unit,
+    onSettings: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
     val focus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
-    LaunchedEffect(Unit) { focus.requestFocus() }
-    Row(Modifier.fillMaxSize().padding(start = 4.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconAction(Glyph.Back, "关闭搜索", onClose)
-        BasicTextField(
-            value = query,
-            onValueChange = onQuery,
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
-            cursorBrush = SolidColor(colors.primary),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
-            modifier = Modifier.weight(1f).height(48.dp).focusRequester(focus),
-            decorationBox = { field ->
+    var lockCenter by remember { mutableStateOf(Offset.Unspecified) }
+    val morph by animateFloatAsState(
+        targetValue = if (searching) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.76f, stiffness = 390f),
+        label = "gooSearchMorph",
+    )
+
+    LaunchedEffect(searching) {
+        if (searching) {
+            runCatching { focus.requestFocus() }
+        } else {
+            focusManager.clearFocus()
+        }
+    }
+
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val browseAlpha = (1f - morph * 2.4f).coerceIn(0f, 1f)
+        if (browseAlpha > 0.01f) {
+            Row(
+                Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 6.dp)
+                    .graphicsLayer { alpha = browseAlpha },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Spacer(Modifier.weight(1f))
+                if (hasItems) {
+                    IconAction(Glyph.Shuffle, "随机漫游", onRandom)
+                }
+                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    if (morph <= 0.02f) {
+                        IconAction(Glyph.Search, "搜索名称、标签或链接", { onSearchingChange(true) })
+                    }
+                }
+                IconAction(
+                    Glyph.Lock,
+                    "锁定",
+                    { onLock(lockCenter) },
+                    modifier = Modifier.onGloballyPositioned { lockCenter = it.boundsInRoot().center },
+                )
+                IconAction(Glyph.Settings, "设置", onSettings)
+            }
+        }
+
+        if (searching || morph > 0.01f) {
+            val wPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+            val hPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+            val pillH = with(density) { 44.dp.toPx() }
+            val topPx = (hPx - pillH) / 2f
+            val bottomPx = topPx + pillH
+
+            // Resting search button center sits 126.dp from the right edge (Settings 48 + Lock 48 + half Search 24 + 6 margin).
+            val originCenterPx = (wPx - with(density) { 126.dp.toPx() }).coerceAtLeast(pillH)
+            val originLeft = originCenterPx - pillH / 2f
+            val originRight = originCenterPx + pillH / 2f
+
+            val sidePad = with(density) { 14.dp.toPx() }
+            val gapPx = with(density) { 10.dp.toPx() }
+            val targetCancelRight = wPx - sidePad
+            val targetCancelLeft = targetCancelRight - pillH
+            val targetFieldLeft = sidePad
+            val targetFieldRight = (targetCancelLeft - gapPx).coerceAtLeast(targetFieldLeft + pillH)
+
+            val minEdge = with(density) { 6.dp.toPx() }
+            val fieldLeft = lerpFloat(originLeft, targetFieldLeft, morph).coerceAtLeast(minEdge)
+            val fieldRight = maxOf(lerpFloat(originRight, targetFieldRight, morph), fieldLeft + pillH * 0.85f)
+            val cancelLeft = lerpFloat(originLeft, targetCancelLeft, morph)
+            val cancelRight = (cancelLeft + pillH).coerceAtMost(wPx - minEdge)
+
+            val fieldRect = Rect(fieldLeft, topPx, fieldRight, bottomPx)
+            val cancelRect = Rect(cancelLeft, topPx, maxOf(cancelRight, cancelLeft + pillH * 0.85f), bottomPx)
+            val blendPx = with(density) { 9.4.dp.toPx() }
+            val surfaceAlpha = (morph * 3.2f).coerceIn(0f, 1f)
+            val barFill = colors.surfaceContainerHigh
+            val barRim = colors.hairlineDivider
+
+            Canvas(Modifier.fillMaxSize().graphicsLayer { alpha = surfaceAlpha }) {
+                val goo = gooPairPath(fieldRect, cancelRect, blendPx)
+                drawPath(goo, barFill)
+                drawPath(goo, barRim, style = Stroke(width = 0.8.dp.toPx()))
+            }
+
+            val contentAlpha = ((morph - 0.28f) / 0.52f).coerceIn(0f, 1f)
+            Box(
+                Modifier
+                    .offset { IntOffset(fieldRect.left.roundToInt(), fieldRect.top.roundToInt()) }
+                    .size(with(density) { fieldRect.width.toDp() }, 44.dp)
+                    .clip(CircleShape),
+                contentAlignment = Alignment.CenterStart,
+            ) {
                 Row(
-                    Modifier.fillMaxSize().clip(CircleShape).background(colors.surfaceContainerHigh)
-                        .padding(start = 16.dp, end = 4.dp),
+                    Modifier.fillMaxSize().padding(start = 13.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Mark(Glyph.Search, colors.onSurfaceVariant, 18.dp)
-                    Spacer(Modifier.width(10.dp))
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                        if (query.isEmpty()) {
-                            Text("搜索文件名或标签", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
-                        }
-                        field()
-                    }
-                    AnimatedVisibility(
-                        visible = query.isNotEmpty(),
-                        enter = fadeIn() + scaleIn(initialScale = 0.6f),
-                        exit = fadeOut() + scaleOut(targetScale = 0.6f),
-                    ) {
-                        Text(
-                            "$results 项", Modifier.padding(start = 8.dp),
-                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-                    AnimatedVisibility(
-                        visible = query.isNotEmpty(),
-                        enter = fadeIn() + scaleIn(initialScale = 0.6f),
-                        exit = fadeOut() + scaleOut(targetScale = 0.6f),
-                    ) {
-                        IconAction(
-                            Glyph.Close, "清除搜索", { onQuery("") },
-                            tint = colors.onSurfaceVariant, size = 40.dp, iconSize = 18.dp,
+                    if (morph > 0.24f) {
+                        BasicTextField(
+                            value = query,
+                            onValueChange = onQuery,
+                            singleLine = true,
+                            enabled = searching,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+                            cursorBrush = SolidColor(colors.primary),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(start = 10.dp)
+                                .graphicsLayer { alpha = contentAlpha }
+                                .focusRequester(focus),
+                            decorationBox = { innerField ->
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                        if (query.isEmpty()) {
+                                            Text(
+                                                "搜索名称、标签、歌手或链接",
+                                                color = colors.onSurfaceVariant,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        innerField()
+                                    }
+                                    AnimatedVisibility(
+                                        visible = query.isNotEmpty(),
+                                        enter = fadeIn() + scaleIn(initialScale = 0.7f),
+                                        exit = fadeOut() + scaleOut(targetScale = 0.7f),
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                "$results 项",
+                                                Modifier.padding(start = 6.dp, end = 2.dp),
+                                                color = colors.onSurfaceVariant,
+                                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                            )
+                                            IconAction(
+                                                Glyph.Close,
+                                                "清空关键词",
+                                                { onQuery("") },
+                                                tint = colors.onSurfaceVariant,
+                                                size = 36.dp,
+                                                iconSize = 16.dp,
+                                            )
+                                        }
+                                    }
+                                }
+                            },
                         )
                     }
                 }
-            },
-        )
-    }
-}
+            }
 
-@Composable
-private fun SortChip(sort: MediaSort, onSort: (MediaSort) -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    var open by remember { mutableStateOf(false) }
-    Box {
-        FilterChip(
-            selected = sort != MediaSort.Newest,
-            onClick = { open = true },
-            label = { Text(sort.label, maxLines = 1) },
-            leadingIcon = {
-                Mark(Glyph.Sort, if (sort != MediaSort.Newest) colors.onSecondaryContainer else colors.onSurfaceVariant, 16.dp)
-            },
-            shape = CircleShape,
-            colors = FilterChipDefaults.filterChipColors(
-                selectedContainerColor = colors.secondaryContainer,
-                selectedLabelColor = colors.onSecondaryContainer,
-            ),
-        )
-        DropdownMenu(open, { open = false }, shape = RoundedCornerShape(18.dp), containerColor = colors.surfaceContainerHigh) {
-            MediaSort.entries.forEach { option ->
-                DropdownMenuItem(
-                    text = { Text(option.label, color = if (option == sort) colors.primary else colors.onSurface) },
-                    leadingIcon = {
-                        if (option == sort) Mark(Glyph.Check, colors.primary, 18.dp) else Spacer(Modifier.size(18.dp))
+            val closeAlpha = ((morph - 0.36f) / 0.50f).coerceIn(0f, 1f)
+            Box(
+                Modifier
+                    .offset { IntOffset(cancelRect.left.roundToInt(), cancelRect.top.roundToInt()) }
+                    .size(44.dp)
+                    .graphicsLayer {
+                        alpha = closeAlpha
+                        rotationZ = (1f - morph.coerceIn(0f, 1f)) * -90f
+                    }
+                    .elasticPress(enabled = searching, maxScale = 1.12f, pull = 2.dp)
+                    .clip(CircleShape)
+                    .clickable(enabled = searching, role = Role.Button, onClickLabel = "关闭搜索") {
+                        onSearchingChange(false)
+                        onQuery("")
                     },
-                    onClick = {
-                        open = false
-                        onSort(option)
-                    },
-                )
+                contentAlignment = Alignment.Center,
+            ) {
+                Mark(Glyph.Close, colors.onSurfaceVariant, 19.dp, "关闭搜索")
             }
         }
     }
 }
 
 @Composable
-private fun SelectionBar(onClear: () -> Unit, onSelectAll: () -> Unit, onMove: () -> Unit, onDelete: () -> Unit) {
+private fun SortChip(
+    sort: MediaSort,
+    reverseSort: Boolean,
+    onSort: (MediaSort) -> Unit,
+    onToggleReverse: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
+    var open by remember { mutableStateOf(false) }
+    val active = sort != MediaSort.Newest || reverseSort
+    Box {
+        FilterChip(
+            selected = active,
+            onClick = { open = true },
+            label = { Text(sort.labelFor(reverseSort), maxLines = 1) },
+            leadingIcon = {
+                Mark(
+                    if (reverseSort) Glyph.ArrowUp else Glyph.Sort,
+                    if (active) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                    16.dp,
+                )
+            },
+            shape = CircleShape,
+            modifier = Modifier.elasticPress(maxScale = 1.05f, pull = 2.dp),
+            colors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = colors.secondaryContainer,
+                selectedLabelColor = colors.onSecondaryContainer,
+            ),
+        )
+        val sortEntries = buildList {
+            add(PopupEntry.Header("排序方式"))
+            MediaSort.entries.filter { it.primaryOption }.forEach { option ->
+                val glyph = when (option) {
+                    MediaSort.Newest, MediaSort.Oldest -> Glyph.Sort
+                    MediaSort.Name -> Glyph.Edit
+                    MediaSort.Largest -> Glyph.Folder
+                    MediaSort.Duration -> Glyph.Speed
+                }
+                add(
+                    PopupEntry.Item(
+                        label = option.label,
+                        glyph = glyph,
+                        selected = option == sort,
+                        onClick = { onSort(option) },
+                    ),
+                )
+            }
+            add(PopupEntry.Divider)
+            add(
+                PopupEntry.Item(
+                    label = if (reverseSort) "恢复默认方向（${sort.label}）" else "反转方向（${sort.reversedLabel}）",
+                    glyph = if (reverseSort) Glyph.ArrowDown else Glyph.ArrowUp,
+                    selected = reverseSort,
+                    onClick = onToggleReverse,
+                ),
+            )
+        }
+        AnchoredPopupMenu(open, { open = false }, sortEntries)
+    }
+}
+
+@Composable
+private fun SelectionBar(
+    hasPlayable: Boolean,
+    hasVault: Boolean,
+    onClear: () -> Unit,
+    onInvert: () -> Unit,
+    onSelectAll: () -> Unit,
+    onShare: () -> Unit,
+    onBatchRename: () -> Unit,
+    onBatchExport: () -> Unit,
+    onPlaySelection: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    var moreOpen by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxSize().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         IconAction(Glyph.Close, "退出选择", onClear)
         Spacer(Modifier.weight(1f))
+        IconAction(Glyph.Invert, "反选", onInvert)
         IconAction(Glyph.SelectAll, "全选", onSelectAll)
-        IconAction(Glyph.Folder, "移出原件", onMove)
-        IconAction(Glyph.Trash, "删除所选", onDelete, tint = colors.error)
+        IconAction(Glyph.Share, "分享所选", onShare)
+        IconAction(Glyph.Trash, "删除所选", onDelete, tint = colors.destructive)
+        Box {
+            IconAction(Glyph.More, "更多批量操作", { moreOpen = true })
+            val batchEntries = buildList {
+                if (hasPlayable) {
+                    add(
+                        PopupEntry.Item(
+                            label = "作为队列连续播放",
+                            glyph = Glyph.QueueAdd,
+                            onClick = onPlaySelection,
+                        ),
+                    )
+                }
+                add(
+                    PopupEntry.Item(
+                        label = "批量重命名",
+                        glyph = Glyph.Edit,
+                        enabled = hasVault,
+                        onClick = onBatchRename,
+                    ),
+                )
+                add(
+                    PopupEntry.Item(
+                        label = "导出到文件夹",
+                        glyph = Glyph.Download,
+                        enabled = hasVault,
+                        onClick = onBatchExport,
+                    ),
+                )
+                add(PopupEntry.Divider)
+                add(
+                    PopupEntry.Item(
+                        label = "移出本机原件",
+                        glyph = Glyph.Folder,
+                        enabled = hasVault,
+                        onClick = onMove,
+                    ),
+                )
+            }
+            AnchoredPopupMenu(moreOpen, { moreOpen = false }, batchEntries)
+        }
     }
 }
 
@@ -1278,7 +1544,7 @@ internal fun MediaTile(
                 scaleY = grow
             }
             .onPlaced { registry?.register(tileKey, it) }
-            .background(backdrop, RoundedCornerShape(corner))
+            .background(backdrop, SquircleShape(corner))
             .clickable(
                 interactionSource = interaction,
                 indication = null,
@@ -1307,7 +1573,7 @@ internal fun MediaTile(
         val stacked = entry.video && entry.covers.isNotEmpty()
         val inset = if (stacked) (corner * 0.6f).coerceIn(5.dp, 9.dp) else 0.dp
         if (stacked) {
-            val edge = RoundedCornerShape(radius)
+            val edge = SquircleShape(radius)
             Box(
                 Modifier.fillMaxSize().padding(start = inset, bottom = inset)
                     .graphicsLayer {
@@ -1345,11 +1611,28 @@ internal fun MediaTile(
                         Modifier
                     },
                 )
-                .clip(RoundedCornerShape(radius))
+                .clip(SquircleShape(radius))
                 .background(colors.surfaceContainerHigh),
         ) {
             if (entry.audio) AudioTile(entry, model) else Thumbnail(entry, model)
             if (entry.video) VideoBadge(entry.duration)
+            val progress = entry.progressFraction
+            if (progress > 0f) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.Black.copy(alpha = 0.36f)),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(progress)
+                            .background(colors.primary),
+                    )
+                }
+            }
             if (stacked || entry.link != null) {
                 Row(
                     Modifier.align(Alignment.BottomStart).padding(start = 5.dp, bottom = 5.dp)

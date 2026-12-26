@@ -38,11 +38,26 @@ internal enum class MediaFilter(val label: String, val mime: String?, val favori
     Favorites("收藏", null, favorites = true),
 }
 
-internal enum class MediaSort(val label: String, val order: String) {
-    Newest("最新导入", "imported DESC, id DESC"),
-    Oldest("最早导入", "imported ASC, id ASC"),
-    Name("名称", "name COLLATE NOCASE ASC, id ASC"),
-    Largest("文件大小", "bytes DESC, id DESC"),
+internal enum class MediaSort(
+    val label: String,
+    val order: String,
+    val reversedLabel: String = label,
+    val reversedOrder: String = order,
+    val primaryOption: Boolean = true,
+) {
+    Newest("最新导入", "imported DESC, id DESC", "最早导入", "imported ASC, id ASC"),
+    Oldest("最早导入", "imported ASC, id ASC", "最新导入", "imported DESC, id DESC", primaryOption = false),
+    Name("名称", "name COLLATE NOCASE ASC, id ASC", "名称 (Z→A)", "name COLLATE NOCASE DESC, id DESC"),
+    Largest("文件大小", "bytes DESC, id DESC", "文件最小", "bytes ASC, id ASC"),
+    Duration(
+        "媒体时长",
+        "duration DESC, bytes DESC, id DESC",
+        "时长最短",
+        "CASE WHEN duration > 0 THEN 0 ELSE 1 END, duration ASC, bytes ASC, id ASC",
+    );
+
+    fun orderFor(reversed: Boolean): String = if (reversed) reversedOrder else order
+    fun labelFor(reversed: Boolean): String = if (reversed) reversedLabel else label
 }
 
 internal data class MediaEntry(
@@ -64,6 +79,8 @@ internal data class MediaEntry(
     val link: String? = null,
     /** Pictures bound to this video as its covers, first one on top; they are shown stacked with the video. */
     val covers: List<String> = emptyList(),
+    /** Saved playback position in milliseconds for videos and long audio recordings. */
+    val playedMs: Long = 0,
 ) {
     val video get() = mime.startsWith("video/")
     val audio get() = mime.startsWith("audio/")
@@ -75,6 +92,12 @@ internal data class MediaEntry(
     /** Whether there is any picture to show in a tile: a stored thumbnail or a cover. */
     val previewable: Boolean get() = thumbnail || covers.isNotEmpty()
 
+    /** Playback progress fraction in `(0, 1)` when partially watched, or `0f` when unstarted or nearly done. */
+    val progressFraction: Float
+        get() = if (duration > 3_000L && playedMs > 1_200L && playedMs < duration - 1_500L) {
+            (playedMs.toFloat() / duration).coerceIn(0.03f, 0.98f)
+        } else 0f
+
     /** Track title from the file's tags, or the file name without its extension. */
     val displayTitle: String
         get() = title?.takeIf { it.isNotBlank() } ?: name.substringBeforeLast('.').ifBlank { name }
@@ -83,7 +106,7 @@ internal data class MediaEntry(
 /** Facts read from the encrypted original on demand for the details sheet. */
 internal data class MediaDetails(val width: Int? = null, val height: Int? = null, val bitrate: Int? = null)
 
-private const val COLUMNS = "id, name, mime, bytes, duration, thumbnail, marked, imported, title, artist, album, link"
+private const val COLUMNS = "id, name, mime, bytes, duration, thumbnail, marked, imported, title, artist, album, link, played_ms"
 
 internal data class MediaPage(val entries: List<MediaEntry>, val total: Int, val bytes: Long)
 
@@ -146,6 +169,10 @@ internal class MediaLibrary(private val context: Context) {
         tag: String? = null,
         markedOnly: Boolean = false,
         sort: MediaSort = MediaSort.Newest,
+        reverseSort: Boolean = false,
+        inProgressOnly: Boolean = false,
+        withLinkOnly: Boolean = false,
+        untaggedOnly: Boolean = false,
     ): MediaPage {
         val db = database.readableDatabase
         // Pictures bound as covers are shown in their video's stack, not as tiles of their own.
@@ -156,6 +183,9 @@ internal class MediaLibrary(private val context: Context) {
             args += it
         }
         if (markedOnly || filter.favorites) conditions += "marked = 1"
+        if (inProgressOnly) conditions += "duration > 3000 AND played_ms > 1200 AND played_ms < duration - 1500"
+        if (withLinkOnly) conditions += "link IS NOT NULL AND link != ''"
+        if (untaggedOnly) conditions += "NOT EXISTS (SELECT 1 FROM media_tags WHERE media_id = media.id)"
         if (tag != null) {
             conditions += "EXISTS (SELECT 1 FROM media_tags WHERE media_id = media.id AND tag_key = ?)"
             args += tag
@@ -163,9 +193,10 @@ internal class MediaLibrary(private val context: Context) {
         val term = query.trim()
         if (term.isNotEmpty()) {
             val key = tagKey(term)
-            val nameFilter = "(name LIKE ? ESCAPE '\\' OR link LIKE ? ESCAPE '\\')"
-            args += likePattern(term)
-            args += likePattern(term)
+            val pattern = likePattern(term)
+            val nameFilter = "(name LIKE ? ESCAPE '\\' OR link LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' " +
+                "OR artist LIKE ? ESCAPE '\\' OR album LIKE ? ESCAPE '\\')"
+            repeat(5) { args += pattern }
             conditions += if (key.isEmpty()) nameFilter else {
                 args += likePattern(key)
                 "($nameFilter OR EXISTS (SELECT 1 FROM media_tags WHERE media_id = media.id AND tag_key LIKE ? ESCAPE '\\'))"
@@ -179,7 +210,7 @@ internal class MediaLibrary(private val context: Context) {
             }
         } else 0 to 0L
         val rows = db.rawQuery(
-            "SELECT $COLUMNS FROM media WHERE $where ORDER BY ${sort.order} LIMIT ? OFFSET ?",
+            "SELECT $COLUMNS FROM media WHERE $where ORDER BY ${sort.orderFor(reverseSort)} LIMIT ? OFFSET ?",
             (args + listOf(limit.toString(), offset.toString())).toTypedArray(),
         ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.entry()) } }
         return MediaPage(withTags(db, rows), summary.first, summary.second)
@@ -227,6 +258,70 @@ internal class MediaLibrary(private val context: Context) {
     /** Attaches a web or Telegram address to an item, or removes it with null. */
     fun setLink(id: String, link: String?) {
         database.writableDatabase.update("media", ContentValues().apply { put("link", link) }, "id = ?", arrayOf(id))
+    }
+
+    /** Sanitizes a user-supplied file name and preserves the original extension when none is typed. */
+    private fun sanitizeFileName(raw: String, fallbackOldName: String): String? {
+        val cleaned = raw.trim().replace(Regex("""[/\\:\u0000-\u001F]"""), "_").trim('.')
+        if (cleaned.isEmpty() || cleaned.length > 240) return null
+        val oldExt = fallbackOldName.substringAfterLast('.', "").takeIf { it.isNotBlank() && it.length <= 12 }
+        return if (oldExt != null && '.' !in cleaned) "$cleaned.$oldExt" else cleaned
+    }
+
+    fun rename(id: String, rawName: String): MediaEntry {
+        val current = mediaEntry(id) ?: throw IOException("Media no longer exists")
+        val target = sanitizeFileName(rawName, current.name) ?: throw IOException("Invalid file name")
+        database.writableDatabase.update("media", ContentValues().apply { put("name", target) }, "id = ?", arrayOf(id))
+        return mediaEntry(id) ?: current.copy(name = target)
+    }
+
+    fun batchRename(ids: List<String>, rawPrefix: String, startNumber: Int = 1): List<MediaEntry> {
+        val base = rawPrefix.trim().replace(Regex("""[/\\:\u0000-\u001F]"""), "_").trim('.')
+        if (base.isEmpty() || base.length > 180 || ids.isEmpty()) throw IOException("Invalid prefix")
+        val byId = entries(ids).associateBy { it.id }
+        val ordered = ids.mapNotNull(byId::get)
+        if (ordered.isEmpty()) return emptyList()
+        val digits = maxOf(2, (startNumber + ordered.size - 1).toString().length)
+        val db = database.writableDatabase
+        db.beginTransaction()
+        try {
+            ordered.forEachIndexed { index, entry ->
+                val ext = entry.name.substringAfterLast('.', "").takeIf { it.isNotBlank() && it.length <= 12 }
+                val num = (startNumber + index).toString().padStart(digits, '0')
+                val nextName = if (ext != null) "${base}_$num.$ext" else "${base}_$num"
+                db.update("media", ContentValues().apply { put("name", nextName) }, "id = ?", arrayOf(entry.id))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return entries(ids)
+    }
+
+    /** Encrypts and stores an in-memory [Bitmap] (such as a captured video frame) directly into the vault. */
+    suspend fun addBitmap(name: String, bitmap: Bitmap): String {
+        val bytes = java.io.ByteArrayOutputStream().use { out ->
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) throw IOException("Frame encoding failed")
+            out.toByteArray()
+        }
+        val id = bytes.inputStream().use { stage(name, "image/jpeg", it, null) }
+        try {
+            publishStaged(listOf(id))
+            return id
+        } catch (error: Exception) {
+            discardStaged(listOf(id))
+            throw error
+        }
+    }
+
+    /** Opens a decrypted read stream for an item verified as ready in the catalog (used by zero-disk share). */
+    fun openDecryptedStream(id: String): InputStream {
+        val exists = database.readableDatabase.rawQuery(
+            "SELECT 1 FROM media WHERE id = ? AND state = 'ready'",
+            arrayOf(id),
+        ).use { it.moveToFirst() }
+        if (!exists) throw IOException("Media not found")
+        return crypto.input(original(id), id)
     }
 
     /**
@@ -875,6 +970,22 @@ internal class MediaLibrary(private val context: Context) {
         }
     }
 
+    suspend fun exportToDirectory(entry: MediaEntry, treeUri: Uri, usedNames: MutableSet<String>) {
+        val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+        val stem = entry.name.substringBeforeLast('.', entry.name).ifBlank { "media" }
+        val ext = entry.name.substringAfterLast('.', "").takeIf { it.isNotBlank() && '.' in entry.name }
+        var candidate = if (ext != null) "$stem.$ext" else stem
+        var counter = 1
+        while (!usedNames.add(candidate.lowercase(Locale.ROOT))) {
+            candidate = if (ext != null) "$stem ($counter).$ext" else "$stem ($counter)"
+            counter++
+        }
+        val target = DocumentsContract.createDocument(resolver, parentUri, entry.mime, candidate)
+            ?: throw IOException("Unable to create document in folder")
+        export(entry, target)
+    }
+
     private suspend fun digest(source: InputStream, expected: Long): ByteArray = source.use { input ->
         val coroutine = currentCoroutineContext()
         val hash = MessageDigest.getInstance("SHA-256")
@@ -976,6 +1087,26 @@ internal class MediaLibrary(private val context: Context) {
         else -> imageDetails { crypto.input(original(entry.id), entry.id) }
     }
 
+    /** Extracts a full-resolution frame at [positionMs] from either an encrypted vault video or a local URI. */
+    fun extractVideoFrame(entry: MediaEntry, positionMs: Long): Bitmap? {
+        val timeUs = positionMs.coerceAtLeast(0L) * 1_000L
+        return if (entry.local) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(context, LocalFiles.uri(entry))
+                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                    ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } finally {
+                runCatching { retriever.release() }
+            }
+        } else {
+            withRetriever(entry) { retriever ->
+                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                    ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            }
+        }
+    }
+
     private fun <T> withRetriever(entry: MediaEntry, read: (MediaMetadataRetriever) -> T): T {
         val retriever = MediaMetadataRetriever()
         val source = VideoSource(channel(entry), entry.bytes)
@@ -1037,6 +1168,7 @@ internal class MediaLibrary(private val context: Context) {
             artist = column("artist")?.let { getString(it) },
             album = column("album")?.let { getString(it) },
             link = column("link")?.let { getString(it) },
+            playedMs = column("played_ms")?.let { getLong(it) } ?: 0L,
         )
     }
 

@@ -1,6 +1,12 @@
 package com.mediacompact.app
 
+import android.app.Activity
 import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.Build
+import android.os.CancellationSignal
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
@@ -28,10 +34,37 @@ internal class PrivacyLock(context: Context) {
     val locked = mutableLocked.asStateFlow()
 
     val autoLock: Boolean get() = preferences.getBoolean(KEY_AUTO, false)
+    val biometricUnlock: Boolean get() = preferences.getBoolean(KEY_BIOMETRIC, false)
     val pinLength: Int get() = preferences.getInt(KEY_LENGTH, DEFAULT_PIN.length)
     val usingDefaultPin: Boolean get() = preferences.getString(KEY_HASH, null) == null
 
     fun setAutoLock(enabled: Boolean) = preferences.edit().putBoolean(KEY_AUTO, enabled).apply()
+
+    fun setBiometricUnlock(enabled: Boolean) = preferences.edit().putBoolean(KEY_BIOMETRIC, enabled).apply()
+
+    fun canUseBiometric(context: Context): Boolean = runCatching {
+        when {
+            Build.VERSION.SDK_INT >= 30 -> {
+                val manager = context.getSystemService(BiometricManager::class.java)
+                val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.BIOMETRIC_WEAK
+                manager?.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
+            }
+            Build.VERSION.SDK_INT == 29 -> {
+                @Suppress("DEPRECATION")
+                context.getSystemService(BiometricManager::class.java)?.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS
+            }
+            else -> context.packageManager.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT)
+        }
+    }.getOrDefault(false)
+
+    /** Unlocks after OS biometric verification succeeds, respecting any active brute-force cooldown wait. */
+    fun unlockByBiometric(): UnlockResult {
+        waitSeconds().takeIf { it > 0 }?.let { return UnlockResult.Wait(it) }
+        preferences.edit().putBoolean(KEY_LOCKED, false).putInt(KEY_FAILS, 0).putLong(KEY_WAIT, 0).apply()
+        mutableLocked.value = false
+        return UnlockResult.Success
+    }
 
     fun lock() {
         preferences.edit().putBoolean(KEY_LOCKED, true).apply()
@@ -155,11 +188,39 @@ internal class PrivacyLock(context: Context) {
         private const val ITERATIONS = 120_000
         private const val KEY_LOCKED = "locked"
         private const val KEY_AUTO = "auto_lock"
+        private const val KEY_BIOMETRIC = "biometric_unlock"
         private const val KEY_HASH = "pin_hash"
         private const val KEY_LENGTH = "pin_length"
         private const val KEY_FAILS = "failed_attempts"
         private const val KEY_UNTIL = "wait_until_elapsed"
         private const val KEY_WAIT = "wait_duration"
         private const val KEY_BOOT = "wait_boot"
+
+        fun promptBiometric(
+            activity: Activity,
+            signal: CancellationSignal,
+            onAuthenticated: () -> Unit,
+            onFailed: () -> Unit = {},
+        ) {
+            runCatching {
+                val prompt = BiometricPrompt.Builder(activity)
+                    .setTitle("验证身份以解锁")
+                    .setNegativeButton("使用数字密码", activity.mainExecutor) { _, _ -> }
+                    .build()
+                prompt.authenticate(
+                    signal,
+                    activity.mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                            onAuthenticated()
+                        }
+
+                        override fun onAuthenticationFailed() {
+                            onFailed()
+                        }
+                    },
+                )
+            }
+        }
     }
 }

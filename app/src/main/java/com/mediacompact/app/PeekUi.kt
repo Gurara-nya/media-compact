@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -91,7 +92,11 @@ internal fun MediaPeek(
     onDismiss: () -> Unit,
     onOpen: (MediaEntry) -> Unit,
     onFavorite: () -> Unit,
+    onEditTags: () -> Unit,
     onEditLink: () -> Unit,
+    onRename: () -> Unit,
+    onShare: () -> Unit,
+    onEnqueueNext: (() -> Unit)? = null,
     onOpenLink: (String) -> Unit,
     onPromoteCover: (String) -> Unit,
     onRemoveCover: (String) -> Unit,
@@ -158,15 +163,16 @@ internal fun MediaPeek(
                         scaleY = scale
                     }
                     alpha = (progress * 2.4f).coerceIn(0f, 1f)
-                },
-            shape = RoundedCornerShape(30.dp),
-            color = colors.surfaceContainerLow,
-            shadowElevation = 18.dp,
+                }
+                .elasticPress(enabled = !leaving, maxScale = 1.015f, pull = 3.dp),
+            shape = SquircleShape(30.dp),
+            color = colors.floatingContainer,
+            shadowElevation = 20.dp,
         ) {
             Column {
                 Box(
                     Modifier.fillMaxWidth().aspectRatio(4f / 3f)
-                        .clip(RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp))
+                        .clip(SquircleShape(topStart = 30.dp, topEnd = 30.dp, bottomEnd = 0.dp, bottomStart = 0.dp))
                         .background(Color.Black),
                 ) {
                     if (entry.video && entry.covers.isNotEmpty()) {
@@ -236,24 +242,78 @@ internal fun MediaPeek(
                         )
                     }
                     Spacer(Modifier.height(14.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(onClick = { open() }, modifier = Modifier.weight(1f)) {
+                    var moreMenu by remember { mutableStateOf(false) }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { open() },
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            modifier = Modifier.weight(1f).height(44.dp),
+                        ) {
                             Mark(if (entry.video || entry.audio) Glyph.Play else Glyph.Image, colors.onPrimary, 18.dp)
                             Spacer(Modifier.width(8.dp))
-                            Text(if (entry.video || entry.audio) "播放" else "查看")
+                            Text(if (entry.video || entry.audio) "播放" else "查看", maxLines = 1)
                         }
-                        FilledTonalIconButton(onClick = {
-                            haptics.performHapticFeedback(if (entry.marked) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
-                            onFavorite()
-                        }) {
+                        FilledTonalIconButton(
+                            onClick = {
+                                haptics.performHapticFeedback(if (entry.marked) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
+                                onFavorite()
+                            },
+                            modifier = Modifier.size(42.dp),
+                        ) {
                             Mark(
                                 if (entry.marked) Glyph.HeartFilled else Glyph.Heart,
                                 if (entry.marked) FavoriteRed else colors.onSecondaryContainer, 20.dp,
                                 if (entry.marked) "取消收藏" else "收藏",
                             )
                         }
-                        FilledTonalIconButton(onClick = onEditLink) {
-                            Mark(Glyph.Link, colors.onSecondaryContainer, 20.dp, if (link == null) "添加链接" else "编辑链接")
+                        FilledTonalIconButton(onClick = onEditTags, modifier = Modifier.size(42.dp)) {
+                            Mark(Glyph.Tag, colors.onSecondaryContainer, 19.dp, "收藏与标签")
+                        }
+                        FilledTonalIconButton(
+                            onClick = {
+                                close()
+                                onShare()
+                            },
+                            modifier = Modifier.size(42.dp),
+                        ) {
+                            Mark(Glyph.Share, colors.onSecondaryContainer, 19.dp, "分享")
+                        }
+                        Box {
+                            FilledTonalIconButton(onClick = { moreMenu = true }, modifier = Modifier.size(42.dp)) {
+                                Mark(Glyph.More, colors.onSecondaryContainer, 19.dp, "更多操作")
+                            }
+                            val peekActions = buildList {
+                                if ((entry.audio || entry.video) && onEnqueueNext != null) {
+                                    add(
+                                        PopupEntry.Item(
+                                            label = "加入下一首播放",
+                                            glyph = Glyph.QueueAdd,
+                                            onClick = {
+                                                onEnqueueNext()
+                                                close()
+                                            },
+                                        ),
+                                    )
+                                }
+                                add(
+                                    PopupEntry.Item(
+                                        label = if (entry.link == null) "添加来源链接" else "编辑来源链接",
+                                        glyph = Glyph.Link,
+                                        onClick = onEditLink,
+                                    ),
+                                )
+                                if (!entry.local) {
+                                    add(
+                                        PopupEntry.Item(
+                                            label = "重命名文件",
+                                            glyph = Glyph.Edit,
+                                            onClick = onRename,
+                                        ),
+                                    )
+                                }
+                            }
+                            AnchoredPopupMenu(moreMenu, { moreMenu = false }, peekActions)
                         }
                     }
                 }
@@ -345,26 +405,26 @@ private fun CoverPager(
             var menu by remember { mutableStateOf(false) }
             Box(Modifier.align(Alignment.TopEnd).padding(6.dp)) {
                 IconAction(Glyph.More, "封面操作", { menu = true }, tint = Color.White)
-                DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(18.dp), containerColor = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                val coverActions = buildList {
                     if (pager.currentPage > 0) {
-                        DropdownMenuItem(
-                            text = { Text("设为首张封面") },
-                            leadingIcon = { Mark(Glyph.Stack, MaterialTheme.colorScheme.onSurfaceVariant, 20.dp) },
-                            onClick = {
-                                menu = false
-                                onPromote(current.id)
-                            },
+                        add(
+                            PopupEntry.Item(
+                                label = "设为首张封面",
+                                glyph = Glyph.Stack,
+                                onClick = { onPromote(current.id) },
+                            ),
                         )
                     }
-                    DropdownMenuItem(
-                        text = { Text("取消这张封面") },
-                        leadingIcon = { Mark(Glyph.Close, MaterialTheme.colorScheme.onSurfaceVariant, 20.dp) },
-                        onClick = {
-                            menu = false
-                            onRemove(current.id)
-                        },
+                    add(
+                        PopupEntry.Item(
+                            label = "取消这张封面",
+                            glyph = Glyph.Close,
+                            destructive = true,
+                            onClick = { onRemove(current.id) },
+                        ),
                     )
                 }
+                AnchoredPopupMenu(menu, { menu = false }, coverActions)
             }
         }
         if (covers.size > 1) {

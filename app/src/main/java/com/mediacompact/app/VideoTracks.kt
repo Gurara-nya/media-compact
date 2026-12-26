@@ -54,6 +54,8 @@ internal fun VideoTracksDialog(player: Player, onDismiss: () -> Unit) {
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        shape = SquircleShape(PrismCorner.Alert),
+        containerColor = MaterialTheme.colorScheme.floatingContainer,
         title = { Text("音轨与字幕") },
         text = {
             Column(Modifier.heightIn(max = 350.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(5.dp)) {

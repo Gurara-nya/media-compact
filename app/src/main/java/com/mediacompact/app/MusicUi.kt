@@ -378,8 +378,8 @@ internal fun SharedTransitionScope.MiniPlayer(
                 boundsTransform = MusicBoundsTransform,
                 resizeMode = SharedTransitionScope.ResizeMode.RemeasureToBounds,
             )
-            .shadow(14.dp, RoundedCornerShape(22.dp))
-            .clip(RoundedCornerShape(22.dp))
+            .shadow(14.dp, SquircleShape(22.dp))
+            .clip(SquircleShape(22.dp))
             .background(Brush.horizontalGradient(listOf(lerp(base, Color.White, 0.06f), base)))
             .clickable(onClickLabel = "展开播放器", onClick = onExpand)
             .pointerInput(Unit) {
@@ -422,7 +422,7 @@ internal fun SharedTransitionScope.MiniPlayer(
                 entry, art,
                 Modifier.size(48.dp)
                     .sharedElement(rememberSharedContentState(MusicArtKey), visibility, boundsTransform = MusicBoundsTransform)
-                    .clip(RoundedCornerShape(14.dp)),
+                    .clip(SquircleShape(14.dp)),
                 glyphSize = 22.dp,
             )
             Spacer(Modifier.width(12.dp))
@@ -472,6 +472,7 @@ internal fun SharedTransitionScope.NowPlaying(
     model: LibraryViewModel,
     palette: ArtPalette,
     onCollapse: () -> Unit,
+    onShare: ((MediaEntry) -> Unit)? = null,
 ) {
     val last = remember { arrayOfNulls<MediaEntry>(1) }
     music.current?.let { last[0] = it }
@@ -557,10 +558,15 @@ internal fun SharedTransitionScope.NowPlaying(
                         style = MaterialTheme.typography.labelSmall,
                     )
                 }
-                PlayerMenu(entry, onMark = { if (!entry.local) model.toggleMarked(entry) }, onStop = {
-                    onCollapse()
-                    player.stop()
-                })
+                PlayerMenu(
+                    entry = entry,
+                    onMark = { if (!entry.local) model.toggleMarked(entry) },
+                    onShare = onShare?.let { action -> { action(entry) } },
+                    onStop = {
+                        onCollapse()
+                        player.stop()
+                    },
+                )
             }
             Spacer(Modifier.weight(1f))
             ArtCarousel(music, model, visibility, Modifier.fillMaxWidth().widthIn(max = 460.dp))
@@ -728,8 +734,8 @@ private fun SharedTransitionScope.ArtCarousel(
                                 Modifier
                             },
                         )
-                        .shadow(24.dp, RoundedCornerShape(28.dp))
-                        .clip(RoundedCornerShape(28.dp)),
+                        .shadow(24.dp, SquircleShape(28.dp))
+                        .clip(SquircleShape(28.dp)),
                     glyphSize = 96.dp,
                 )
             }
@@ -779,7 +785,10 @@ private fun ModeButton(glyph: Glyph, label: String, active: Boolean, accent: Col
 @Composable
 private fun PlayerChip(glyph: Glyph, label: String, onClick: () -> Unit) {
     Row(
-        Modifier.clip(CircleShape).background(Color.White.copy(alpha = 0.12f))
+        Modifier
+            .elasticPress(maxScale = 1.06f, pull = 2.dp)
+            .clip(CircleShape)
+            .background(Color.White.copy(alpha = 0.12f))
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -797,17 +806,14 @@ private fun SpeedChip(speed: Float, onSpeed: (Float) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
         PlayerChip(Glyph.Speed, "${speed.toString().removeSuffix(".0")}×") { open = true }
-        DropdownMenu(open, { open = false }, shape = RoundedCornerShape(18.dp)) {
-            listOf(0.75f, 1f, 1.25f, 1.5f, 2f).forEach { value ->
-                DropdownMenuItem(
-                    text = { Text("${value.toString().removeSuffix(".0")}×", color = if (value == speed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface) },
-                    onClick = {
-                        open = false
-                        onSpeed(value)
-                    },
-                )
-            }
+        val entries = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f).map { value ->
+            PopupEntry.Item(
+                label = "${value.toString().removeSuffix(".0")}×",
+                selected = value == speed,
+                onClick = { onSpeed(value) },
+            )
         }
+        AnchoredPopupMenu(open, { open = false }, entries, darkThemeOverride = true)
     }
 }
 
@@ -828,37 +834,80 @@ private fun SleepChip(music: MusicState, onSleep: (Int?) -> Unit) {
     }
     Box {
         PlayerChip(Glyph.Moon, label) { open = true }
-        DropdownMenu(open, { open = false }, shape = RoundedCornerShape(18.dp)) {
+        val entries = buildList {
             if (music.sleepAt > 0 || music.sleepAfterTrack) {
-                DropdownMenuItem(text = { Text("关闭定时") }, onClick = { open = false; onSleep(0) })
+                add(
+                    PopupEntry.Item(
+                        label = "关闭定时",
+                        glyph = Glyph.Close,
+                        destructive = true,
+                        onClick = { onSleep(0) },
+                    ),
+                )
+                add(PopupEntry.Divider)
             }
-            listOf(15, 30, 45, 60).forEach { minutes ->
-                DropdownMenuItem(text = { Text("$minutes 分钟后") }, onClick = { open = false; onSleep(minutes) })
+            listOf(15, 30, 45, 60, 90).forEach { minutes ->
+                add(
+                    PopupEntry.Item(
+                        label = "$minutes 分钟后",
+                        glyph = Glyph.Moon,
+                        onClick = { onSleep(minutes) },
+                    ),
+                )
             }
-            DropdownMenuItem(text = { Text("播完当前曲目") }, onClick = { open = false; onSleep(null) })
+            add(
+                PopupEntry.Item(
+                    label = "播完当前曲目",
+                    glyph = Glyph.Music,
+                    selected = music.sleepAfterTrack,
+                    onClick = { onSleep(null) },
+                ),
+            )
         }
+        AnchoredPopupMenu(open, { open = false }, entries, darkThemeOverride = true)
     }
 }
 
 @Composable
-private fun PlayerMenu(entry: MediaEntry, onMark: () -> Unit, onStop: () -> Unit) {
+private fun PlayerMenu(
+    entry: MediaEntry,
+    onMark: () -> Unit,
+    onShare: (() -> Unit)?,
+    onStop: () -> Unit,
+) {
     var open by remember { mutableStateOf(false) }
     Box {
         IconAction(Glyph.More, "播放器操作", { open = true }, tint = Color.White)
-        DropdownMenu(open, { open = false }, shape = RoundedCornerShape(18.dp)) {
+        val entries = buildList {
             if (!entry.local) {
-                DropdownMenuItem(
-                    text = { Text(if (entry.marked) "取消收藏" else "收藏") },
-                    leadingIcon = { Mark(if (entry.marked) Glyph.HeartFilled else Glyph.Heart, MaterialTheme.colorScheme.onSurfaceVariant, 20.dp) },
-                    onClick = { open = false; onMark() },
+                add(
+                    PopupEntry.Item(
+                        label = if (entry.marked) "取消收藏" else "收藏",
+                        glyph = if (entry.marked) Glyph.HeartFilled else Glyph.Heart,
+                        onClick = onMark,
+                    ),
                 )
             }
-            DropdownMenuItem(
-                text = { Text("停止播放") },
-                leadingIcon = { Mark(Glyph.Close, MaterialTheme.colorScheme.onSurfaceVariant, 20.dp) },
-                onClick = { open = false; onStop() },
+            if (onShare != null) {
+                add(
+                    PopupEntry.Item(
+                        label = "分享当前媒体",
+                        glyph = Glyph.Share,
+                        onClick = onShare,
+                    ),
+                )
+            }
+            add(PopupEntry.Divider)
+            add(
+                PopupEntry.Item(
+                    label = "停止播放",
+                    glyph = Glyph.Close,
+                    destructive = true,
+                    onClick = onStop,
+                ),
             )
         }
+        AnchoredPopupMenu(open, { open = false }, entries, darkThemeOverride = true)
     }
 }
 
@@ -866,49 +915,133 @@ private fun PlayerMenu(entry: MediaEntry, onMark: () -> Unit, onStop: () -> Unit
 @Composable
 private fun QueueSheet(music: MusicState, model: LibraryViewModel, onDismiss: () -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val rowStepPx = with(density) { 62.dp.toPx() }
     val sheet = rememberModalBottomSheetState()
     val list = rememberLazyListState(initialFirstVisibleItemIndex = (music.index - 2).coerceAtLeast(0))
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet, containerColor = colors.surfaceContainerLow) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.Bottom) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheet,
+        shape = SquircleShape(topStart = 30.dp, topEnd = 30.dp, bottomEnd = 0.dp, bottomStart = 0.dp),
+        containerColor = colors.surfaceContainerLow,
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text("播放队列", style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.width(10.dp))
             Text("${music.queue.size} 首", color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
-        }
-        Spacer(Modifier.height(8.dp))
-        LazyColumn(state = list, contentPadding = PaddingValues(bottom = 16.dp), modifier = Modifier.navigationBarsPadding()) {
-            itemsIndexed(music.queue, key = { _, item -> item.id }) { index, item ->
-                val current = index == music.index
-                val background by animateColorAsState(
-                    if (current) colors.primaryContainer.copy(alpha = 0.55f) else Color.Transparent, tween(240), label = "queueRow",
-                )
-                val art by produceState(remember(item.id) { model.cachedThumbnail(item) }, item.id) {
-                    if (value == null) value = model.thumbnail(item)
-                }
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp).clip(RoundedCornerShape(18.dp))
-                        .background(background).clickable { model.music.skipTo(index) }
-                        .padding(horizontal = 12.dp, vertical = 8.dp).animateItem(),
-                    verticalAlignment = Alignment.CenterVertically,
+            Spacer(Modifier.weight(1f))
+            if (music.queue.isNotEmpty()) {
+                androidx.compose.material3.TextButton(
+                    onClick = {
+                        onDismiss()
+                        model.music.stop()
+                    },
                 ) {
-                    AlbumArt(item, art, Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)), glyphSize = 22.dp)
-                    Spacer(Modifier.width(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            item.displayTitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            color = if (current) colors.primary else colors.onSurface, style = MaterialTheme.typography.titleSmall,
-                        )
-                        Text(
-                            item.artist ?: item.album ?: durationLabel(item.duration), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
-                        )
+                    Text("清空", color = colors.destructive, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Box(Modifier.fillMaxWidth().weight(1f, fill = false)) {
+            LazyColumn(
+                state = list,
+                contentPadding = PaddingValues(bottom = 20.dp),
+                modifier = Modifier.navigationBarsPadding(),
+            ) {
+                itemsIndexed(music.queue, key = { _, item -> item.id }) { index, item ->
+                    val current = index == music.index
+                    val background by animateColorAsState(
+                        if (current) colors.primaryContainer.copy(alpha = 0.55f) else Color.Transparent,
+                        tween(240),
+                        label = "queueRow",
+                    )
+                    val art by produceState(remember(item.id) { model.cachedThumbnail(item) }, item.id) {
+                        if (value == null) value = model.thumbnail(item)
                     }
-                    if (current) {
-                        Equalizer(music.playing, colors.primary, Modifier.padding(horizontal = 8.dp))
-                    } else if (item.duration > 0) {
-                        Text(durationLabel(item.duration), color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                    var dragAccum by remember(item.id) { mutableFloatStateOf(0f) }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 2.dp)
+                            .clip(SquircleShape(18.dp))
+                            .background(background)
+                            .clickable { model.music.skipTo(index) }
+                            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
+                            .animateItem(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AlbumArt(item, art, Modifier.size(46.dp).clip(SquircleShape(12.dp)), glyphSize = 21.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                item.displayTitle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = if (current) colors.primary else colors.onSurface,
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Text(
+                                item.artist ?: item.album ?: durationLabel(item.duration),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = colors.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        if (current) {
+                            Equalizer(music.playing, colors.primary, Modifier.padding(horizontal = 6.dp))
+                        } else if (item.duration > 0) {
+                            Text(
+                                durationLabel(item.duration),
+                                Modifier.padding(end = 4.dp),
+                                color = colors.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            )
+                        }
+                        if (music.queue.size > 1) {
+                            Box(
+                                Modifier
+                                    .size(34.dp)
+                                    .draggable(
+                                        state = rememberDraggableState { delta ->
+                                            dragAccum += delta
+                                            val steps = (dragAccum / rowStepPx).toInt()
+                                            if (steps != 0) {
+                                                val liveIdx = model.music.state.value.queue.indexOfFirst { it.id == item.id }
+                                                if (liveIdx >= 0) {
+                                                    val target = (liveIdx + steps).coerceIn(0, model.music.state.value.queue.lastIndex)
+                                                    if (target != liveIdx) {
+                                                        haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
+                                                        model.music.moveQueueItem(liveIdx, target)
+                                                        dragAccum -= (target - liveIdx) * rowStepPx
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        orientation = Orientation.Vertical,
+                                        onDragStopped = { dragAccum = 0f },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Mark(Glyph.DragHandle, colors.onSurfaceVariant.copy(alpha = 0.7f), 18.dp, "拖动排序")
+                            }
+                            IconAction(
+                                Glyph.Close,
+                                "移出队列",
+                                { model.music.removeQueueAt(index) },
+                                tint = colors.onSurfaceVariant,
+                                size = 34.dp,
+                                iconSize = 17.dp,
+                            )
+                        }
                     }
                 }
             }
+            FloatingListScrollbar(state = list, topPadding = 4.dp, bottomPadding = 20.dp)
         }
     }
 }

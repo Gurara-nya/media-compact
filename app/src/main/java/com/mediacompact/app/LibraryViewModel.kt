@@ -23,8 +23,12 @@ import kotlinx.coroutines.withContext
 internal data class LibraryState(
     val filter: MediaFilter = MediaFilter.All,
     val sort: MediaSort = MediaSort.Newest,
+    val reverseSort: Boolean = false,
     val query: String = "",
     val selectedTag: MediaTag? = null,
+    val inProgressOnly: Boolean = false,
+    val withLinkOnly: Boolean = false,
+    val untaggedOnly: Boolean = false,
     /** Show the library in collapsible sections, one per tag, with favourites first. */
     val grouped: Boolean = false,
     val collapsed: Set<String> = emptySet(),
@@ -109,6 +113,8 @@ internal data class SettingsState(
     val update: UpdateResult = UpdateResult.Idle,
     val lastBackupAt: Long = 0,
     val autoLock: Boolean = false,
+    val biometricAvailable: Boolean = false,
+    val biometricUnlock: Boolean = false,
     val pinLength: Int = PrivacyLock.DEFAULT_PIN.length,
     val defaultPin: Boolean = true,
     /** Keep a playing video's sound going when the app is left. */
@@ -127,11 +133,17 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     val library = MediaLibrary.shared(application)
     private val preferences = application.getSharedPreferences("media_compact_settings", Context.MODE_PRIVATE)
     private val mutableState = MutableStateFlow(
-        LibraryState(
-            sort = MediaSort.entries.firstOrNull { it.name == preferences.getString("sort", null) } ?: MediaSort.Newest,
-            grouped = preferences.getBoolean("grouped", false),
-            collapsed = preferences.getStringSet("collapsed_sections", null).orEmpty().toSet(),
-        ),
+        run {
+            val storedSort = MediaSort.entries.firstOrNull { it.name == preferences.getString("sort", null) } ?: MediaSort.Newest
+            val normalizedSort = if (storedSort == MediaSort.Oldest) MediaSort.Newest else storedSort
+            val storedReverse = preferences.getBoolean("reverse_sort", storedSort == MediaSort.Oldest)
+            LibraryState(
+                sort = normalizedSort,
+                reverseSort = storedReverse,
+                grouped = preferences.getBoolean("grouped", false),
+                collapsed = preferences.getStringSet("collapsed_sections", null).orEmpty().toSet(),
+            )
+        },
     )
     val state = mutableState.asStateFlow()
     private val mutableLocal = MutableStateFlow(LocalState())
@@ -143,6 +155,8 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         SettingsState(
             lastBackupAt = preferences.getLong("last_backup_at", 0),
             autoLock = privacy.autoLock,
+            biometricAvailable = privacy.canUseBiometric(application),
+            biometricUnlock = privacy.biometricUnlock,
             pinLength = privacy.pinLength,
             defaultPin = privacy.usingDefaultPin,
             backgroundVideo = preferences.getBoolean("background_video", true),
@@ -152,6 +166,16 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         ),
     )
     val settings = mutableSettings.asStateFlow()
+    private val mutableTheme = MutableStateFlow(
+        ThemePreferences(
+            mode = ThemeMode.entries.firstOrNull { it.name == preferences.getString("theme_mode", null) } ?: ThemeMode.System,
+            palette = AccentPalette.entries.firstOrNull { it.name == preferences.getString("theme_palette", null) && it.available }
+                ?: AccentPalette.Indigo,
+            pureBlack = preferences.getBoolean("pure_black", false),
+            tintedSurfaces = preferences.getBoolean("tinted_surfaces", false),
+        ),
+    )
+    val theme = mutableTheme.asStateFlow()
     private var externalTasks = 0
     private var externalSince = 0L
     private val previewIo = Dispatchers.IO.limitedParallelism(3)
@@ -170,6 +194,8 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     private val labelEdits = Mutex()
     private val mutableDuplicates = MutableStateFlow<DuplicateScan>(DuplicateScan.Idle)
     val duplicates = mutableDuplicates.asStateFlow()
+    private val mutableIncoming = MutableStateFlow<IncomingPayload?>(null)
+    val incoming = mutableIncoming.asStateFlow()
     private var duplicateJob: Job? = null
     @Volatile private var duplicateRun = 0
     private var pendingPin: String? = null
@@ -199,16 +225,52 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
 
     fun filterTag(tag: MediaTag?) {
         if (tag?.key == state.value.selectedTag?.key) return
-        mutableState.update { it.copy(selectedTag = tag) }
+        mutableState.update { it.copy(selectedTag = tag, untaggedOnly = if (tag != null) false else it.untaggedOnly) }
         refresh()
     }
 
-    fun sort(value: MediaSort) {
-        if (value == state.value.sort) return
-        preferences.edit().putString("sort", value.name).apply()
-        mutableState.update { it.copy(sort = value) }
+    fun toggleInProgressOnly() {
+        mutableState.update { it.copy(inProgressOnly = !it.inProgressOnly) }
         refresh()
     }
+
+    fun toggleWithLinkOnly() {
+        mutableState.update { it.copy(withLinkOnly = !it.withLinkOnly) }
+        refresh()
+    }
+
+    fun toggleUntaggedOnly() {
+        mutableState.update {
+            val next = !it.untaggedOnly
+            it.copy(untaggedOnly = next, selectedTag = if (next) null else it.selectedTag)
+        }
+        refresh()
+    }
+
+    fun clearAllFilters() {
+        mutableState.update {
+            it.copy(
+                query = "",
+                filter = MediaFilter.All,
+                selectedTag = null,
+                inProgressOnly = false,
+                withLinkOnly = false,
+                untaggedOnly = false,
+            )
+        }
+        refresh()
+    }
+
+    fun sort(value: MediaSort, reverse: Boolean = state.value.reverseSort) {
+        val normalized = if (value == MediaSort.Oldest) MediaSort.Newest else value
+        val rev = if (value == MediaSort.Oldest) true else reverse
+        if (normalized == state.value.sort && rev == state.value.reverseSort) return
+        preferences.edit().putString("sort", normalized.name).putBoolean("reverse_sort", rev).apply()
+        mutableState.update { it.copy(sort = normalized, reverseSort = rev) }
+        refresh()
+    }
+
+    fun toggleSortDirection() = sort(state.value.sort, !state.value.reverseSort)
 
     fun setGrouped(grouped: Boolean) {
         if (grouped == state.value.grouped) return
@@ -242,8 +304,19 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
                     prepareCatalog()
                     val tags = library.tags()
                     val activeTag = tags.firstOrNull { it.key == selected.selectedTag?.key }
-                    val result = library.page(selected.filter, selected.query, 0, limit, count = true,
-                        tag = activeTag?.key, sort = selected.sort)
+                    val result = library.page(
+                        filter = selected.filter,
+                        query = selected.query,
+                        offset = 0,
+                        limit = limit,
+                        count = true,
+                        tag = activeTag?.key,
+                        sort = selected.sort,
+                        reverseSort = selected.reverseSort,
+                        inProgressOnly = selected.inProgressOnly,
+                        withLinkOnly = selected.withLinkOnly,
+                        untaggedOnly = selected.untaggedOnly,
+                    )
                     Triple(result, tags, activeTag)
                 }
                 mutableState.update {
@@ -265,8 +338,19 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         pageJob = viewModelScope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    library.page(current.filter, current.query, current.items.size, PAGE_SIZE, count = false,
-                        tag = current.selectedTag?.key, sort = current.sort)
+                    library.page(
+                        filter = current.filter,
+                        query = current.query,
+                        offset = current.items.size,
+                        limit = PAGE_SIZE,
+                        count = false,
+                        tag = current.selectedTag?.key,
+                        sort = current.sort,
+                        reverseSort = current.reverseSort,
+                        inProgressOnly = current.inProgressOnly,
+                        withLinkOnly = current.withLinkOnly,
+                        untaggedOnly = current.untaggedOnly,
+                    )
                 }
                 mutableState.update { it.copy(items = it.items + result.entries) }
             } catch (error: CancellationException) {
@@ -277,9 +361,16 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    fun add(uris: List<Uri>, grantFlags: Int = 0) {
+    fun add(
+        uris: List<Uri>,
+        grantFlags: Int = 0,
+        initialMarked: Boolean = false,
+        initialTags: List<MediaTag> = emptyList(),
+        initialLink: String? = null,
+    ) {
         if (uris.isEmpty() || writeJob?.isActive == true) return
         pageJob?.cancel()
+        val validLink = initialLink?.let(::normalizeLink)
         writeJob = viewModelScope.launch {
             var imported = 0
             val movable = mutableListOf<String>()
@@ -291,6 +382,10 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
                     val authorized = withContext(Dispatchers.IO) {
                         prepareCatalog()
                         val id = library.add(uri, grantFlags)
+                        if (initialMarked || initialTags.isNotEmpty()) {
+                            runCatching { library.updateLabels(id, marked = if (initialMarked) true else null, tags = initialTags.takeIf { it.isNotEmpty() }) }
+                        }
+                        if (validLink != null) runCatching { library.setLink(id, validLink) }
                         runCatching { library.authorizedRemoval(id) }.getOrNull()
                             ?.takeIf { it.access == SourceAccess.Document }
                     }
@@ -312,6 +407,117 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
                 it.copy(busy = null, progress = null, message = message, batchMoveIds = movable)
             }
             refresh()
+        }
+    }
+
+    fun renameMedia(entry: MediaEntry, rawName: String): Boolean {
+        val trimmed = rawName.trim()
+        if (trimmed.isEmpty()) return false
+        viewModelScope.launch {
+            labelEdits.withLock {
+                try {
+                    val updated = withContext(Dispatchers.IO) { library.rename(entry.id, trimmed) }
+                    replaceEdited(listOf(updated))
+                    notify("已重命名为「${updated.name}」")
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    notify("无法重命名此文件")
+                }
+            }
+            refresh(keepLoaded = true)
+        }
+        return true
+    }
+
+    fun batchRenameMedia(entries: List<MediaEntry>, rawPrefix: String, startNumber: Int = 1): Boolean {
+        val trimmed = rawPrefix.trim()
+        if (trimmed.isEmpty() || entries.isEmpty()) return false
+        val ids = entries.map { it.id }
+        viewModelScope.launch {
+            labelEdits.withLock {
+                try {
+                    val updated = withContext(Dispatchers.IO) { library.batchRename(ids, trimmed, startNumber) }
+                    replaceEdited(updated)
+                    notify("已批量重命名 ${updated.size} 项")
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    notify("批量重命名失败")
+                }
+            }
+            refresh(keepLoaded = true)
+        }
+        return true
+    }
+
+    fun captureVideoFrameAt(video: MediaEntry, positionMs: Long, asCover: Boolean) {
+        if (writeJob?.isActive == true) {
+            notify("当前有文件任务正在进行，请稍后再试")
+            return
+        }
+        val base = video.name.substringBeforeLast('.', video.name).ifBlank { "frame" }
+        val stamp = System.currentTimeMillis() % 100_000
+        val fileName = "${base}_${durationLabel(positionMs).replace(':', '-')}_$stamp.jpg"
+        viewModelScope.launch {
+            labelEdits.withLock {
+                try {
+                    val edited = withContext(Dispatchers.IO) {
+                        prepareCatalog()
+                        val bitmap = library.extractVideoFrame(video, positionMs)
+                            ?: throw java.io.IOException("Frame extraction returned null")
+                        val frameId = try {
+                            library.addBitmap(fileName, bitmap)
+                        } finally {
+                            bitmap.recycle()
+                        }
+                        if (asCover && !video.local) {
+                            library.addCovers(video.id, listOf(frameId))
+                            library.promoteCover(video.id, frameId)
+                            library.entries(listOf(video.id))
+                        } else emptyList()
+                    }
+                    if (edited.isNotEmpty()) replaceEdited(edited)
+                    notify(if (asCover && !video.local) "已截取当前画面并设为视频封面" else "已截取当前画面并加密存入媒体库")
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    notify("无法截取当前视频画面")
+                }
+            }
+            refresh(keepLoaded = true)
+        }
+    }
+
+    fun exportBatch(entries: List<MediaEntry>, treeUri: Uri) {
+        val vaultEntries = entries.filterNot { it.local }
+        if (vaultEntries.isEmpty() || writeJob?.isActive == true) return
+        writeJob = viewModelScope.launch {
+            val usedNames = HashSet<String>()
+            var exported = 0
+            vaultEntries.forEachIndexed { index, entry ->
+                mutableState.update {
+                    it.copy(
+                        busy = "正在导出 ${index + 1} / ${vaultEntries.size}",
+                        progress = index / vaultEntries.size.toFloat(),
+                    )
+                }
+                try {
+                    withContext(Dispatchers.IO) { library.exportToDirectory(entry, treeUri, usedNames) }
+                    exported++
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    // Continue exporting remaining items.
+                }
+            }
+            val failed = vaultEntries.size - exported
+            val msg = when {
+                failed == 0 -> "已导出 $exported 项到所选文件夹"
+                exported == 0 -> "导出失败，请检查所选文件夹的写入权限和空间"
+                else -> "已导出 $exported 项，$failed 项未完成"
+            }
+            mutableState.update { it.copy(busy = null, progress = null, message = msg) }
         }
     }
 
@@ -637,8 +843,20 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         viewModelScope.launch {
             val queue = section?.filter { it.audio } ?: withContext(Dispatchers.IO) {
                 runCatching {
-                    library.page(MediaFilter.Audio, current.query, 0, MAX_QUEUE, count = false,
-                        tag = current.selectedTag?.key, markedOnly = current.filter.favorites, sort = current.sort).entries
+                    library.page(
+                        filter = MediaFilter.Audio,
+                        query = current.query,
+                        offset = 0,
+                        limit = MAX_QUEUE,
+                        count = false,
+                        tag = current.selectedTag?.key,
+                        markedOnly = current.filter.favorites,
+                        sort = current.sort,
+                        reverseSort = current.reverseSort,
+                        inProgressOnly = current.inProgressOnly,
+                        withLinkOnly = current.withLinkOnly,
+                        untaggedOnly = current.untaggedOnly,
+                    ).entries
                 }.getOrDefault(emptyList())
             }.let { if (it.any { item -> item.id == entry.id }) it else listOf(entry) + it }
             if (locked.value) return@launch
@@ -646,8 +864,17 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
+    /** Plays a chosen list of audio or video tracks directly in the background audio player. */
+    fun playQueue(entries: List<MediaEntry>, startIndex: Int = 0, shuffle: Boolean = false) {
+        val playable = entries.filter { it.audio || it.video }
+        if (playable.isEmpty() || locked.value) return
+        val ordered = if (shuffle) playable.shuffled() else playable
+        music.play(ordered, if (shuffle) 0 else startIndex.coerceIn(0, ordered.lastIndex))
+        if (shuffle) music.setShuffle(true)
+    }
+
     /** Opens files picked from the device without importing them; they live in memory until the app is closed. */
-    fun openLocal(uris: List<Uri>) {
+    fun openLocal(uris: List<Uri>, autoOpenFirst: Boolean = false) {
         if (uris.isEmpty()) return
         localJob?.cancel()
         mutableLocal.update { it.copy(loading = true) }
@@ -659,9 +886,16 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
                 current.copy(items = opened + current.items.filterNot { it.id in fresh }, loading = false)
             }
             when {
-                opened.isEmpty() -> localMessage("无法打开所选文件")
-                opened.size < uris.size -> localMessage("已打开 ${opened.size} 项，${uris.size - opened.size} 项不是可播放的媒体")
-                opened.size == 1 -> showLocal(opened.single())
+                opened.isEmpty() -> {
+                    val msg = "无法打开所选文件"
+                    if (locked.value) localMessage(msg) else notify(msg)
+                }
+                opened.size < uris.size -> {
+                    val msg = "已打开 ${opened.size} 项，${uris.size - opened.size} 项不是可播放的媒体"
+                    if (locked.value) localMessage(msg) else notify(msg)
+                    if (autoOpenFirst) showLocal(opened.first())
+                }
+                opened.size == 1 || autoOpenFirst -> showLocal(opened.first())
             }
         }
     }
@@ -698,7 +932,22 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         runCatching { library.albumArt(entry, 1080) }.getOrNull() ?: runCatching { library.thumbnail(entry) }.getOrNull()
     }
 
+    fun dismissIncoming() {
+        mutableIncoming.value = null
+    }
+
+    /** Handles external VIEW or SEND intents while preserving vault stealth when locked. */
+    fun receiveIncoming(payload: IncomingPayload) {
+        if (payload.viewOnly || locked.value) {
+            openLocal(payload.uris)
+        } else {
+            mutableIncoming.value = payload
+        }
+    }
+
     fun lockNow() {
+        mutableIncoming.value = null
+        VaultShareProvider.revokeAll()
         // Files opened from the device are not private; only vault playback stops with the lock.
         if (music.state.value.hasVault) music.stop()
         open(null)
@@ -707,6 +956,15 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
 
     suspend fun unlock(pin: CharArray): UnlockResult {
         val result = withContext(Dispatchers.Default) { privacy.attempt(pin) }
+        if (result == UnlockResult.Success) mutableLocal.update { it.copy(opened = null) }
+        return result
+    }
+
+    val biometricActive: Boolean
+        get() = privacy.biometricUnlock && privacy.canUseBiometric(getApplication())
+
+    fun unlockWithBiometric(): UnlockResult {
+        val result = privacy.unlockByBiometric()
         if (result == UnlockResult.Success) mutableLocal.update { it.copy(opened = null) }
         return result
     }
@@ -726,14 +984,47 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         mutableSettings.update { it.copy(autoPip = enabled) }
     }
 
+    fun setThemeMode(mode: ThemeMode) {
+        preferences.edit().putString("theme_mode", mode.name).apply()
+        mutableTheme.update { it.copy(mode = mode) }
+    }
+
+    fun setAccentPalette(palette: AccentPalette) {
+        if (!palette.available) return
+        preferences.edit().putString("theme_palette", palette.name).apply()
+        mutableTheme.update { it.copy(palette = palette) }
+    }
+
+    fun setPureBlack(enabled: Boolean) {
+        preferences.edit().putBoolean("pure_black", enabled).apply()
+        mutableTheme.update { it.copy(pureBlack = enabled) }
+    }
+
+    fun setTintedSurfaces(enabled: Boolean) {
+        preferences.edit().putBoolean("tinted_surfaces", enabled).apply()
+        mutableTheme.update { it.copy(tintedSurfaces = enabled) }
+    }
+
     /** Re-reads whether battery optimisation is off for the app, e.g. after returning from the system screen. */
-    fun refreshUnrestricted() = mutableSettings.update { it.copy(unrestricted = unrestricted(getApplication())) }
+    fun refreshUnrestricted() = mutableSettings.update {
+        val app = getApplication<Application>()
+        it.copy(
+            unrestricted = unrestricted(app),
+            biometricAvailable = privacy.canUseBiometric(app),
+            biometricUnlock = privacy.biometricUnlock,
+        )
+    }
 
     fun lockWait(): Int = privacy.waitSeconds()
 
     fun setAutoLock(enabled: Boolean) {
         privacy.setAutoLock(enabled)
         mutableSettings.update { it.copy(autoLock = enabled) }
+    }
+
+    fun setBiometricUnlock(enabled: Boolean) {
+        privacy.setBiometricUnlock(enabled)
+        mutableSettings.update { it.copy(biometricUnlock = enabled) }
     }
 
     fun changePin(current: CharArray, next: CharArray) {
@@ -774,6 +1065,8 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     // Auto lock hides the library but leaves background music alone; manual locking stops it.
     private fun autoLockNow() {
         if (privacy.autoLock && !locked.value) {
+            mutableIncoming.value = null
+            VaultShareProvider.revokeAll()
             open(null)
             privacy.lock()
         }
@@ -837,9 +1130,17 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     }
 
     fun saveVideoPosition(entry: MediaEntry, positionMs: Long) {
-        if (playbackPositions.put(entry.id, positionMs) == positionMs) return
+        val clamped = positionMs.coerceAtLeast(0)
+        if (playbackPositions.put(entry.id, clamped) == clamped) return
+        mutableState.update { current ->
+            if (current.items.none { it.id == entry.id } && current.opened?.id != entry.id) current
+            else current.copy(
+                items = current.items.map { if (it.id == entry.id) it.copy(playedMs = clamped) else it },
+                opened = current.opened?.let { if (it.id == entry.id) it.copy(playedMs = clamped) else it },
+            )
+        }
         viewModelScope.launch(playbackIo) {
-            runCatching { library.saveVideoPosition(entry.id, positionMs) }
+            runCatching { library.saveVideoPosition(entry.id, clamped) }
         }
     }
 
@@ -1141,13 +1442,20 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     private fun backupSettings(): Map<String, String> = buildMap {
         val current = state.value
         val options = settings.value
+        val appearance = theme.value
         put("sort", current.sort.name)
+        put("reverse_sort", current.reverseSort.toString())
         put("grouped", current.grouped.toString())
         put("collapsed_sections", current.collapsed.joinToString("\n"))
         put("background_video", options.backgroundVideo.toString())
         put("auto_pip", options.autoPip.toString())
         put("mute_without_headphones", options.muteWithoutHeadphones.toString())
         put("auto_lock", privacy.autoLock.toString())
+        put("biometric_unlock", privacy.biometricUnlock.toString())
+        put("theme_mode", appearance.mode.name)
+        put("theme_palette", appearance.palette.name)
+        put("pure_black", appearance.pureBlack.toString())
+        put("tinted_surfaces", appearance.tintedSurfaces.toString())
         privacy.exportPin()?.let { (hash, length) ->
             put("pin", hash)
             put("pin_length", length.toString())
@@ -1166,6 +1474,12 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         flag("auto_pip")?.let(::setAutoPip)
         flag("mute_without_headphones")?.let(::setMuteWithoutHeadphones)
         flag("auto_lock")?.let(::setAutoLock)
+        flag("biometric_unlock")?.let(::setBiometricUnlock)
+        values["theme_mode"]?.let { name -> ThemeMode.entries.firstOrNull { it.name == name } }?.let(::setThemeMode)
+        values["theme_palette"]?.let { name -> AccentPalette.entries.firstOrNull { it.name == name && it.available } }
+            ?.let(::setAccentPalette)
+        flag("pure_black")?.let(::setPureBlack)
+        flag("tinted_surfaces")?.let(::setTintedSurfaces)
         val pin = values["pin"]
         val length = values["pin_length"]?.toIntOrNull()
         if (pin != null && length != null && privacy.usingDefaultPin && privacy.validStoredPin(pin, length)) {
@@ -1200,8 +1514,10 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     private fun applyViewSettings(values: Map<String, String>) {
         fun flag(key: String) = values[key]?.toBooleanStrictOrNull()
         values["sort"]?.let { name -> MediaSort.entries.firstOrNull { it.name == name } }?.let { sort ->
-            preferences.edit().putString("sort", sort.name).apply()
-            mutableState.update { it.copy(sort = sort) }
+            val normalized = if (sort == MediaSort.Oldest) MediaSort.Newest else sort
+            val reverse = flag("reverse_sort") ?: (sort == MediaSort.Oldest)
+            preferences.edit().putString("sort", normalized.name).putBoolean("reverse_sort", reverse).apply()
+            mutableState.update { it.copy(sort = normalized, reverseSort = reverse) }
         }
         flag("grouped")?.let { grouped ->
             preferences.edit().putBoolean("grouped", grouped).apply()

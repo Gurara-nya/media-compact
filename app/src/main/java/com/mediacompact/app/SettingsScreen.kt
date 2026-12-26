@@ -18,6 +18,10 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,6 +33,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -79,6 +84,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.text.DateFormat
@@ -89,8 +100,13 @@ import androidx.compose.runtime.setValue
 @Composable
 internal fun SettingsScreen(
     state: SettingsState,
+    theme: ThemePreferences,
     busy: String?,
     onBack: () -> Unit,
+    onThemeModeChange: (ThemeMode) -> Unit,
+    onPaletteChange: (AccentPalette) -> Unit,
+    onPureBlackChange: (Boolean) -> Unit,
+    onTintedSurfacesChange: (Boolean) -> Unit,
     onCleanup: () -> Unit,
     onDuplicates: () -> Unit,
     onCreateBackup: () -> Unit,
@@ -100,6 +116,7 @@ internal fun SettingsScreen(
     onRefresh: () -> Unit,
     onLockNow: () -> Unit,
     onAutoLockChange: (Boolean) -> Unit,
+    onBiometricUnlockChange: (Boolean) -> Unit,
     onChangePin: () -> Unit,
     pipSupported: Boolean,
     onBackgroundVideoChange: (Boolean) -> Unit,
@@ -110,11 +127,22 @@ internal fun SettingsScreen(
     val colors = MaterialTheme.colorScheme
     SettingsScaffold(title = "设置", subtitle = null, onBack = onBack, list = rememberLazyListState()) {
         item(key = "storage") { StorageCard(state.storage, state.loading, state.failed, onRefresh) }
+        item(key = "appearance-title") { SectionTitle("外观与主题") }
+        item(key = "appearance") {
+            AppearanceCard(
+                theme = theme,
+                onModeChange = onThemeModeChange,
+                onPaletteChange = onPaletteChange,
+                onPureBlackChange = onPureBlackChange,
+                onTintedSurfacesChange = onTintedSurfacesChange,
+            )
+        }
         item(key = "library-title") { SectionTitle("媒体库") }
         item(key = "library") {
             SettingsGroup {
                 SettingsRow(
                     Glyph.Copy, "查找重复文件", "找出内容完全相同的文件，删除多余的副本", onDuplicates,
+                    showDivider = true,
                     trailing = { Mark(Glyph.ChevronRight, colors.onSurfaceVariant, 20.dp) },
                 )
                 SettingsRow(
@@ -134,18 +162,21 @@ internal fun SettingsScreen(
                     SettingsRow(
                         Glyph.Sound, "后台播放", "离开应用或锁屏后，视频继续播放声音",
                         onClick = { onBackgroundVideoChange(!state.backgroundVideo) },
-                        trailing = { Switch(checked = state.backgroundVideo, onCheckedChange = onBackgroundVideoChange) },
+                        showDivider = true,
+                        trailing = { PrismSwitch(checked = state.backgroundVideo, onCheckedChange = onBackgroundVideoChange) },
                     )
                     SettingsRow(
                         Glyph.Muted, "未连接耳机时视频静音", "没有耳机就不从扬声器外放，并在画面上提醒",
                         onClick = { onMuteWithoutHeadphonesChange(!state.muteWithoutHeadphones) },
-                        trailing = { Switch(checked = state.muteWithoutHeadphones, onCheckedChange = onMuteWithoutHeadphonesChange) },
+                        showDivider = true,
+                        trailing = { PrismSwitch(checked = state.muteWithoutHeadphones, onCheckedChange = onMuteWithoutHeadphonesChange) },
                     )
                     if (pipSupported) {
                         SettingsRow(
                             Glyph.Pip, "自动小窗", "播放视频时回到桌面，画面缩成悬浮小窗",
                             onClick = { onAutoPipChange(!state.autoPip) },
-                            trailing = { Switch(checked = state.autoPip, onCheckedChange = onAutoPipChange) },
+                            showDivider = true,
+                            trailing = { PrismSwitch(checked = state.autoPip, onCheckedChange = onAutoPipChange) },
                         )
                     }
                     SettingsRow(
@@ -169,12 +200,21 @@ internal fun SettingsScreen(
         item(key = "privacy") {
             Column {
                 SettingsGroup {
-                    SettingsRow(Glyph.Lock, "立即锁定", "锁定后只显示空白首页，仍可打开本机文件播放", onLockNow)
+                    SettingsRow(Glyph.Lock, "立即锁定", "锁定后只显示空白首页，仍可打开本机文件播放", onLockNow, showDivider = true)
                     SettingsRow(
                         Glyph.Shield, "离开应用时自动锁定", "切到其他应用或锁屏后锁定，后台音乐继续播放",
                         onClick = { onAutoLockChange(!state.autoLock) },
-                        trailing = { Switch(checked = state.autoLock, onCheckedChange = onAutoLockChange) },
+                        showDivider = true,
+                        trailing = { PrismSwitch(checked = state.autoLock, onCheckedChange = onAutoLockChange) },
                     )
+                    if (state.biometricAvailable) {
+                        SettingsRow(
+                            Glyph.Fingerprint, "生物识别解锁", "唤出密码盘后可用指纹或面容解锁，不暴露空白首页",
+                            onClick = { onBiometricUnlockChange(!state.biometricUnlock) },
+                            showDivider = true,
+                            trailing = { PrismSwitch(checked = state.biometricUnlock, onCheckedChange = onBiometricUnlockChange) },
+                        )
+                    }
                     SettingsRow(
                         Glyph.Edit, "修改解锁密码",
                         if (state.defaultPin) "正在使用默认密码 ${PrivacyLock.DEFAULT_PIN}" else "${state.pinLength} 位数字密码",
@@ -197,6 +237,7 @@ internal fun SettingsScreen(
                     SettingsRow(
                         Glyph.Shield, "备份媒体库", lastBackupLabel(state.lastBackupAt), onCreateBackup,
                         enabled = busy == null && (state.storage?.mediaBytes ?: 0) > 0,
+                        showDivider = true,
                     )
                     SettingsRow(
                         Glyph.Restore, "恢复备份", "把备份里的媒体追加到当前库", onRestoreBackup,
@@ -214,13 +255,129 @@ internal fun SettingsScreen(
         item(key = "about-title") { SectionTitle("关于") }
         item(key = "about") {
             SettingsGroup {
-                UpdateRow(state.update, onCheckUpdates, onOpenLink)
+                UpdateRow(state.update, onCheckUpdates, onOpenLink, showDivider = true)
                 SettingsRow(
                     Glyph.External, "GitHub", "查看源代码和全部发行版",
                     { onOpenLink("${ReleaseUpdates.PROJECT}/releases") },
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun AppearanceCard(
+    theme: ThemePreferences,
+    onModeChange: (ThemeMode) -> Unit,
+    onPaletteChange: (AccentPalette) -> Unit,
+    onPureBlackChange: (Boolean) -> Unit,
+    onTintedSurfacesChange: (Boolean) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val haptics = LocalHapticFeedback.current
+    val palettes = remember { AccentPalette.entries.filter { it.available } }
+    SettingsGroup {
+        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                GlyphBadge(Glyph.Palette, colors.primary)
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("深浅外观与主题色", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "${theme.mode.label} · ${theme.palette.label}",
+                        color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            SegmentedTabs(
+                labels = ThemeMode.entries.map { it.label },
+                selected = theme.mode.ordinal,
+                onSelect = { onModeChange(ThemeMode.entries[it]) },
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                palettes.forEach { palette ->
+                    val active = theme.palette == palette
+                    Column(
+                        Modifier
+                            .clip(SquircleShape(14.dp))
+                            .elasticPress(maxScale = 1.08f, pull = 2.dp)
+                            .clickable(role = Role.RadioButton) {
+                                if (!active) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                    onPaletteChange(palette)
+                                }
+                            }
+                            .semantics {
+                                selected = active
+                                contentDescription = palette.label
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Box(
+                            Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(if (palette == AccentPalette.Dynamic) colors.primary else palette.swatch)
+                                .border(
+                                    width = if (active) 2.5.dp else 1.dp,
+                                    color = if (active) colors.onSurface else colors.hairlineDivider,
+                                    shape = CircleShape,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = active,
+                                enter = scaleIn(spring(dampingRatio = 0.45f, stiffness = 680f), initialScale = 0.2f) + fadeIn(),
+                                exit = scaleOut(tween(110), targetScale = 0.2f) + fadeOut(),
+                            ) {
+                                Mark(Glyph.Check, Color.White, 18.dp)
+                            }
+                            if (!active && palette == AccentPalette.Dynamic) {
+                                Mark(Glyph.Sparkle, Color.White.copy(alpha = 0.9f), 16.dp)
+                            }
+                        }
+                        Spacer(Modifier.height(5.dp))
+                        Text(
+                            palette.label,
+                            color = if (active) colors.primary else colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+        SettingsGroupDivider(insetStart = 16.dp)
+        SettingsRow(
+            Glyph.Moon,
+            "纯黑深色背景",
+            "深色模式下使用 OLED 纯黑底色，层次对比更鲜明",
+            onClick = { onPureBlackChange(!theme.pureBlack) },
+            showDivider = true,
+            trailing = { PrismSwitch(checked = theme.pureBlack, onCheckedChange = onPureBlackChange) },
+        )
+        SettingsRow(
+            Glyph.Sparkle,
+            "主题色微染表面",
+            "将页面与卡片底色融入轻微的主题色调",
+            onClick = { onTintedSurfacesChange(!theme.tintedSurfaces) },
+            enabled = theme.palette != AccentPalette.Monochrome,
+            trailing = {
+                PrismSwitch(
+                    checked = theme.tintedSurfaces,
+                    onCheckedChange = onTintedSurfacesChange,
+                    enabled = theme.palette != AccentPalette.Monochrome,
+                )
+            },
+        )
     }
 }
 
@@ -263,12 +420,15 @@ private fun SettingsScaffold(
                 }
             },
         )
-        LazyColumn(
-            modifier = Modifier.weight(1f).widthIn(max = 760.dp).fillMaxWidth().align(Alignment.CenterHorizontally),
-            state = list,
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottom + 28.dp),
-            content = content,
-        )
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                modifier = Modifier.fillMaxHeight().widthIn(max = 760.dp).fillMaxWidth().align(Alignment.TopCenter),
+                state = list,
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottom + 28.dp),
+                content = content,
+            )
+            FloatingListScrollbar(state = list, bottomPadding = bottom + 16.dp)
+        }
     }
 }
 
@@ -277,7 +437,7 @@ private fun StorageCard(storage: LibraryStorage?, loading: Boolean, failed: Bool
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     fun size(bytes: Long) = Formatter.formatShortFileSize(context, bytes)
-    Surface(color = colors.groupContainer, shape = RoundedCornerShape(28.dp), modifier = Modifier.fillMaxWidth()) {
+    Surface(color = colors.groupContainer, shape = SquircleShape(PrismCorner.Xxl), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 GlyphBadge(Glyph.Storage, colors.primary, size = 36.dp, iconSize = 20.dp)
@@ -330,7 +490,7 @@ private fun StorageCard(storage: LibraryStorage?, loading: Boolean, failed: Bool
 }
 
 @Composable
-private fun UpdateRow(update: UpdateResult, onCheck: () -> Unit, onOpenLink: (String) -> Unit) {
+private fun UpdateRow(update: UpdateResult, onCheck: () -> Unit, onOpenLink: (String) -> Unit, showDivider: Boolean = false) {
     val colors = MaterialTheme.colorScheme
     val available = update as? UpdateResult.Available
     SettingsRow(
@@ -339,6 +499,7 @@ private fun UpdateRow(update: UpdateResult, onCheck: () -> Unit, onOpenLink: (St
         subtitle = null,
         onClick = null,
         tint = if (available != null) colors.tertiary else colors.primary,
+        showDivider = showDivider,
         subtitleContent = {
             Column {
                 Text("当前版本 ${BuildConfig.VERSION_NAME}", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
@@ -488,9 +649,9 @@ internal fun SourceCleanupScreen(
 }
 
 private fun groupShape(index: Int, count: Int): Shape {
-    val outer = 24.dp
+    val outer = PrismCorner.ListGroup
     val inner = 6.dp
-    return RoundedCornerShape(
+    return SquircleShape(
         topStart = if (index == 0) outer else inner,
         topEnd = if (index == 0) outer else inner,
         bottomEnd = if (index == count - 1) outer else inner,

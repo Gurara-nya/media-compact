@@ -1,8 +1,10 @@
 package com.mediacompact.app
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import android.app.Activity
 import android.graphics.Bitmap
+import android.os.CancellationSignal
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -419,7 +421,15 @@ internal fun DecoyHome(
                     enter = slideInVertically(spring(dampingRatio = 0.86f, stiffness = 380f)) { it } + fadeIn(tween(160)),
                     exit = slideOutVertically(tween(260, easing = Motion.EmphasizedAccelerate)) { it } + fadeOut(tween(200)),
                 ) {
-                    PinPad(pinLength, waitSeconds, onUnlock, onOrigin, onClose = { padOpen = false })
+                    PinPad(
+                        pinLength = pinLength,
+                        biometricEnabled = model.biometricActive,
+                        waitSeconds = waitSeconds,
+                        onUnlock = onUnlock,
+                        onBiometricUnlock = model::unlockWithBiometric,
+                        onOrigin = onOrigin,
+                        onClose = { padOpen = false },
+                    )
                 }
             }
         }
@@ -429,12 +439,15 @@ internal fun DecoyHome(
 @Composable
 private fun PinPad(
     pinLength: Int,
+    biometricEnabled: Boolean,
     waitSeconds: () -> Int,
     onUnlock: suspend (CharArray) -> UnlockResult,
+    onBiometricUnlock: () -> UnlockResult,
     onOrigin: (Offset) -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val activity = LocalActivity.current
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val digits = remember { mutableStateListOf<Char>() }
@@ -443,7 +456,45 @@ private fun PinPad(
     var wait by remember { mutableIntStateOf(waitSeconds()) }
     var wrong by remember { mutableStateOf(false) }
     var dotsCenter by remember { mutableStateOf(Offset.Unspecified) }
+    var bioSignal by remember { mutableStateOf<CancellationSignal?>(null) }
     val shake = remember { Animatable(1f) }
+
+    fun triggerBiometric() {
+        val host = activity ?: return
+        if (!biometricEnabled || wait > 0 || checking || unlocked) return
+        bioSignal?.cancel()
+        val signal = CancellationSignal()
+        bioSignal = signal
+        PrivacyLock.promptBiometric(
+            activity = host,
+            signal = signal,
+            onAuthenticated = {
+                if (unlocked) return@promptBiometric
+                onOrigin(dotsCenter)
+                val result = onBiometricUnlock()
+                if (result == UnlockResult.Success) {
+                    unlocked = true
+                    haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+                } else if (result is UnlockResult.Wait) {
+                    wait = result.seconds
+                }
+            },
+            onFailed = {
+                haptics.performHapticFeedback(HapticFeedbackType.Reject)
+            },
+        )
+    }
+
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { bioSignal?.cancel() }
+    }
+
+    LaunchedEffect(biometricEnabled) {
+        if (biometricEnabled && wait == 0) {
+            delay(180)
+            triggerBiometric()
+        }
+    }
 
     LaunchedEffect(wait) {
         if (wait > 0) {
@@ -454,6 +505,7 @@ private fun PinPad(
 
     fun submit() {
         if (checking) return
+        bioSignal?.cancel()
         val pin = digits.toCharArray()
         checking = true
         onOrigin(dotsCenter)
@@ -484,9 +536,9 @@ private fun PinPad(
 
     Surface(
         modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp),
-        shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
+        shape = SquircleShape(topStart = 32.dp, topEnd = 32.dp, bottomEnd = 0.dp, bottomStart = 0.dp),
         color = colors.surfaceContainerLow,
-        shadowElevation = 12.dp,
+        shadowElevation = 14.dp,
     ) {
         Column(
             Modifier.navigationBarsPadding().padding(start = 28.dp, end = 28.dp, top = 12.dp, bottom = 20.dp),
@@ -541,10 +593,23 @@ private fun PinPad(
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-                    PadKey(null, Glyph.Close, "关闭", subtle = true, onClick = onClose)
+                    val showBioKey = biometricEnabled && wait == 0
+                    if (showBioKey) {
+                        PadKey(null, Glyph.Fingerprint, "指纹或面容解锁", subtle = false, onClick = ::triggerBiometric)
+                    } else {
+                        PadKey(null, Glyph.Close, "关闭", subtle = true, onClick = onClose)
+                    }
                     PadKey("0", null, "0") { press('0') }
-                    PadKey(null, Glyph.Backspace, "删除", subtle = true) {
-                        if (digits.isNotEmpty() && !checking) {
+                    val rightCloses = showBioKey && digits.isEmpty()
+                    PadKey(
+                        label = null,
+                        glyph = if (rightCloses) Glyph.Close else Glyph.Backspace,
+                        description = if (rightCloses) "关闭" else "删除",
+                        subtle = true,
+                    ) {
+                        if (rightCloses) {
+                            onClose()
+                        } else if (digits.isNotEmpty() && !checking) {
                             haptics.performHapticFeedback(HapticFeedbackType.KeyboardTap)
                             digits.removeAt(digits.lastIndex)
                         }

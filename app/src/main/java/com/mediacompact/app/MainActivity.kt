@@ -15,6 +15,8 @@ import androidx.activity.viewModels
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -44,8 +46,17 @@ class MainActivity : ComponentActivity() {
         if (!model.externalPending) pip.onUserLeaveHint()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        IncomingIntents.parse(this, intent)?.let(model::receiveIncoming)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            IncomingIntents.parse(this, intent)?.let(model::receiveIncoming)
+        }
         enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
         lifecycle.addObserver(LifecycleEventObserver { _, event ->
@@ -60,8 +71,9 @@ class MainActivity : ComponentActivity() {
         ContextCompat.registerReceiver(this, screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
         ContextCompat.registerReceiver(this, pipToggle, IntentFilter(PipController.ACTION_TOGGLE), ContextCompat.RECEIVER_NOT_EXPORTED)
         setContent {
+            val theme by model.theme.collectAsState()
             // Re-apply the bar styles when the theme flips at runtime so the icons always contrast with the app.
-            val dark = isSystemInDarkTheme()
+            val dark = theme.resolveDark(isSystemInDarkTheme())
             DisposableEffect(dark) {
                 enableEdgeToEdge(
                     statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark },
@@ -70,7 +82,7 @@ class MainActivity : ComponentActivity() {
                 onDispose { }
             }
             CompositionLocalProvider(LocalPip provides pip) {
-                CompactTheme { MediaCompactApp(model) }
+                CompactTheme(preferences = theme) { MediaCompactApp(model) }
             }
         }
     }

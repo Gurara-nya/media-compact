@@ -104,6 +104,8 @@ internal fun MediaPeek(
     val colors = MaterialTheme.colorScheme
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val metrics = LocalWindowMetrics.current
+    val wideLayout = metrics.isLandscapeWide || metrics.width >= 760.dp
     val scope = rememberCoroutineScope()
     val appear = remember { Animatable(0f) }
     var leaving by remember { mutableStateOf(false) }
@@ -141,8 +143,8 @@ internal fun MediaPeek(
         )
         Surface(
             modifier = Modifier.align(Alignment.Center)
-                .padding(horizontal = 22.dp)
-                .widthIn(max = 420.dp)
+                .padding(horizontal = 22.dp, vertical = 18.dp)
+                .widthIn(max = if (wideLayout) 700.dp else 420.dp)
                 .fillMaxWidth()
                 .wrapContentHeight()
                 .onPlaced { card = it.boundsInRoot() }
@@ -169,12 +171,8 @@ internal fun MediaPeek(
             color = colors.floatingContainer,
             shadowElevation = 20.dp,
         ) {
-            Column {
-                Box(
-                    Modifier.fillMaxWidth().aspectRatio(4f / 3f)
-                        .clip(SquircleShape(topStart = 30.dp, topEnd = 30.dp, bottomEnd = 0.dp, bottomStart = 0.dp))
-                        .background(Color.Black),
-                ) {
+            val mediaBox: @Composable (Modifier) -> Unit = { boxMod ->
+                Box(boxMod.background(Color.Black)) {
                     if (entry.video && entry.covers.isNotEmpty()) {
                         CoverPager(entry, model, onOpen = { open() }, onPromote = onPromoteCover, onRemove = onRemoveCover)
                     } else {
@@ -185,7 +183,8 @@ internal fun MediaPeek(
                     if (entry.video || entry.audio) {
                         Box(
                             Modifier.align(Alignment.Center).size(64.dp)
-                                .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                                .elasticPress(maxScale = 1.12f, pull = 2.dp)
+                                .background(Color.Black.copy(alpha = 0.48f), CircleShape)
                                 .clickable(role = Role.Button, onClickLabel = "播放") {
                                     haptics.performHapticFeedback(HapticFeedbackType.Confirm)
                                     open()
@@ -194,10 +193,15 @@ internal fun MediaPeek(
                         ) { Mark(Glyph.Play, Color.White, 30.dp, "播放") }
                     }
                 }
-                Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 18.dp)) {
+            }
+
+            val infoPane: @Composable (Modifier) -> Unit = { paneMod ->
+                Column(paneMod.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 18.dp)) {
                     Text(
                         if (entry.audio) entry.displayTitle else entry.name,
-                        style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     val facts = buildList {
                         add(
@@ -213,8 +217,10 @@ internal fun MediaPeek(
                         if (entry.imported > 0) add(DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(entry.imported)) + " 导入")
                     }
                     Text(
-                        facts.joinToString(" · "), Modifier.padding(top = 4.dp),
-                        color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                        facts.joinToString(" · "),
+                        Modifier.padding(top = 4.dp),
+                        color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
                     )
                     if (entry.tags.isNotEmpty()) TagLine(entry.tags, colors.primary, Modifier.padding(top = 6.dp))
                     Spacer(Modifier.height(12.dp))
@@ -222,8 +228,9 @@ internal fun MediaPeek(
                     if (link != null) {
                         Surface(
                             onClick = { onOpenLink(link) },
-                            shape = RoundedCornerShape(16.dp),
+                            shape = SquircleShape(16.dp),
                             color = colors.surfaceContainerHigh,
+                            modifier = Modifier.elasticPress(maxScale = 1.025f, pull = 2.dp),
                         ) {
                             Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Mark(Glyph.Link, colors.primary, 18.dp)
@@ -238,15 +245,16 @@ internal fun MediaPeek(
                     } else if (entry.video && entry.covers.isEmpty()) {
                         Text(
                             "多选这个视频和几张图片，点「设为封面」就能把它们叠在一起。",
-                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
                         )
                     }
+                    if (wideLayout) Spacer(Modifier.weight(1f, fill = false))
                     Spacer(Modifier.height(14.dp))
                     var moreMenu by remember { mutableStateOf(false) }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
+                        PrismButton(
                             onClick = { open() },
-                            shape = CircleShape,
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             modifier = Modifier.weight(1f).height(44.dp),
                         ) {
@@ -254,35 +262,35 @@ internal fun MediaPeek(
                             Spacer(Modifier.width(8.dp))
                             Text(if (entry.video || entry.audio) "播放" else "查看", maxLines = 1)
                         }
-                        FilledTonalIconButton(
+                        PrismTonalIconButton(
+                            glyph = if (entry.marked) Glyph.HeartFilled else Glyph.Heart,
+                            description = if (entry.marked) "取消收藏" else "收藏",
+                            active = entry.marked,
+                            accentTint = if (entry.marked) FavoriteRed else null,
                             onClick = {
                                 haptics.performHapticFeedback(if (entry.marked) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
                                 onFavorite()
                             },
-                            modifier = Modifier.size(42.dp),
-                        ) {
-                            Mark(
-                                if (entry.marked) Glyph.HeartFilled else Glyph.Heart,
-                                if (entry.marked) FavoriteRed else colors.onSecondaryContainer, 20.dp,
-                                if (entry.marked) "取消收藏" else "收藏",
-                            )
-                        }
-                        FilledTonalIconButton(onClick = onEditTags, modifier = Modifier.size(42.dp)) {
-                            Mark(Glyph.Tag, colors.onSecondaryContainer, 19.dp, "收藏与标签")
-                        }
-                        FilledTonalIconButton(
+                        )
+                        PrismTonalIconButton(
+                            glyph = Glyph.Tag,
+                            description = "收藏与标签",
+                            onClick = onEditTags,
+                        )
+                        PrismTonalIconButton(
+                            glyph = Glyph.Share,
+                            description = "分享",
                             onClick = {
                                 close()
                                 onShare()
                             },
-                            modifier = Modifier.size(42.dp),
-                        ) {
-                            Mark(Glyph.Share, colors.onSecondaryContainer, 19.dp, "分享")
-                        }
+                        )
                         Box {
-                            FilledTonalIconButton(onClick = { moreMenu = true }, modifier = Modifier.size(42.dp)) {
-                                Mark(Glyph.More, colors.onSecondaryContainer, 19.dp, "更多操作")
-                            }
+                            PrismTonalIconButton(
+                                glyph = Glyph.More,
+                                description = "更多操作",
+                                onClick = { moreMenu = true },
+                            )
                             val peekActions = buildList {
                                 if ((entry.audio || entry.video) && onEnqueueNext != null) {
                                     add(
@@ -316,6 +324,28 @@ internal fun MediaPeek(
                             AnchoredPopupMenu(moreMenu, { moreMenu = false }, peekActions)
                         }
                     }
+                }
+            }
+
+            if (wideLayout) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    mediaBox(
+                        Modifier
+                            .weight(1.08f)
+                            .aspectRatio(1.18f)
+                            .clip(SquircleShape(topStart = 30.dp, topEnd = 0.dp, bottomEnd = 0.dp, bottomStart = 30.dp)),
+                    )
+                    infoPane(Modifier.weight(1f))
+                }
+            } else {
+                Column {
+                    mediaBox(
+                        Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(4f / 3f)
+                            .clip(SquircleShape(topStart = 30.dp, topEnd = 30.dp, bottomEnd = 0.dp, bottomStart = 0.dp)),
+                    )
+                    infoPane(Modifier.fillMaxWidth())
                 }
             }
         }
@@ -464,8 +494,9 @@ internal fun LinkDialog(initial: String?, onDismiss: () -> Unit, onSave: (String
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     AlertDialog(
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(30.dp),
-        containerColor = colors.surfaceContainerHigh,
+        modifier = Modifier.widthIn(max = 460.dp).elasticPress(maxScale = 1.015f, pull = 3.dp),
+        shape = SquircleShape(PrismCorner.Alert),
+        containerColor = colors.floatingContainer,
         icon = { GlyphBadge(Glyph.Link, colors.primary, size = 52.dp, iconSize = 26.dp) },
         title = { Text(if (initial == null) "添加链接" else "编辑链接") },
         text = {
@@ -481,16 +512,20 @@ internal fun LinkDialog(initial: String?, onDismiss: () -> Unit, onSave: (String
                     supportingText = if (!valid) {{ Text("请输入网址、tg: 或 magnet: 链接") }} else null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { if (valid && changed && onSave(input)) onDismiss() }),
-                    shape = RoundedCornerShape(16.dp),
+                    shape = SquircleShape(16.dp),
                     modifier = Modifier.fillMaxWidth().focusRequester(focus),
                 )
             }
         },
         confirmButton = {
-            TextButton(enabled = valid && changed, onClick = { if (onSave(input)) onDismiss() }) {
+            PrismButton(
+                enabled = valid && changed,
+                destructive = input.isBlank() && initial != null,
+                onClick = { if (onSave(input)) onDismiss() },
+            ) {
                 Text(if (input.isBlank() && initial != null) "移除链接" else "保存")
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { PrismTonalButton(onClick = onDismiss) { Text("取消") } },
     )
 }

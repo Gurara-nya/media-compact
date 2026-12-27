@@ -104,6 +104,7 @@ internal enum class SurfaceLevel {
 internal val LocalSurfaceLevel = compositionLocalOf { SurfaceLevel.Page }
 internal val LocalElevatedSheet = compositionLocalOf { false }
 internal val LocalIsDarkTheme = compositionLocalOf { false }
+internal val LocalThemePreferences = compositionLocalOf { ThemePreferences() }
 
 private data class SeedSpec(
     val lightPrimary: Color,
@@ -439,16 +440,41 @@ internal fun CompactTheme(
         null
     }
     val colors = animateColorScheme(buildColorScheme(preferences, dark, dynamicScheme))
-    MaterialTheme(
-        colorScheme = colors,
-        shapes = CompactShapes,
-        typography = CompactTypography,
-    ) {
-        CompositionLocalProvider(
-            LocalContentColor provides colors.onBackground,
-            LocalIsDarkTheme provides dark,
-            LocalSurfaceLevel provides SurfaceLevel.Page,
-            content = content,
+    ProvideWindowMetrics { metrics ->
+        val typography = androidx.compose.runtime.remember(metrics.widthTier) {
+            compactTypography(metrics.widthTier)
+        }
+        MaterialTheme(
+            colorScheme = colors,
+            shapes = CompactShapes,
+            typography = typography,
+        ) {
+            CompositionLocalProvider(
+                LocalContentColor provides colors.onBackground,
+                LocalIsDarkTheme provides dark,
+                LocalThemePreferences provides preferences,
+                LocalSurfaceLevel provides SurfaceLevel.Page,
+                content = content,
+            )
+        }
+    }
+}
+
+/** Darkroom cinema color scheme matching the user's accent palette for immersive overlays like [MediaViewer]. */
+@Composable
+internal fun rememberDarkInspectorColorScheme(): ColorScheme {
+    val preferences = LocalThemePreferences.current
+    val context = LocalContext.current
+    return androidx.compose.runtime.remember(preferences, context) {
+        val dynamicScheme = if (preferences.palette == AccentPalette.Dynamic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            dynamicDarkColorScheme(context)
+        } else {
+            null
+        }
+        buildColorScheme(
+            preferences = preferences.copy(mode = ThemeMode.Dark, pureBlack = false),
+            dark = true,
+            dynamicScheme = dynamicScheme,
         )
     }
 }

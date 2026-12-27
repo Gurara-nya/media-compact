@@ -125,142 +125,195 @@ internal fun SettingsScreen(
     onMuteWithoutHeadphonesChange: (Boolean) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    SettingsScaffold(title = "设置", subtitle = null, onBack = onBack, list = rememberLazyListState()) {
-        item(key = "storage") { StorageCard(state.storage, state.loading, state.failed, onRefresh) }
-        item(key = "appearance-title") { SectionTitle("外观与主题") }
-        item(key = "appearance") {
-            AppearanceCard(
-                theme = theme,
-                onModeChange = onThemeModeChange,
-                onPaletteChange = onPaletteChange,
-                onPureBlackChange = onPureBlackChange,
-                onTintedSurfacesChange = onTintedSurfacesChange,
+    val metrics = LocalWindowMetrics.current
+    val twoColumns = metrics.useTwoColumnSettings
+
+    val librarySection: @Composable () -> Unit = {
+        SettingsGroup {
+            SettingsRow(
+                Glyph.Copy, "查找重复文件", "找出内容完全相同的文件，删除多余的副本", onDuplicates,
+                showDivider = true,
+                trailing = { Mark(Glyph.ChevronRight, colors.onSurfaceVariant, 20.dp) },
+            )
+            SettingsRow(
+                Glyph.Folder, "原件管理", "查看和移出已导入媒体的原件", onCleanup,
+                trailing = {
+                    state.storage?.pendingSources?.takeIf { it > 0 }?.let { CountBadge("$it 项") }
+                    Spacer(Modifier.width(4.dp))
+                    Mark(Glyph.ChevronRight, colors.onSurfaceVariant, 20.dp)
+                },
             )
         }
-        item(key = "library-title") { SectionTitle("媒体库") }
-        item(key = "library") {
+    }
+
+    val playbackSection: @Composable () -> Unit = {
+        Column {
             SettingsGroup {
                 SettingsRow(
-                    Glyph.Copy, "查找重复文件", "找出内容完全相同的文件，删除多余的副本", onDuplicates,
+                    Glyph.Sound, "后台播放", "离开应用或锁屏后，视频继续播放声音",
+                    onClick = { onBackgroundVideoChange(!state.backgroundVideo) },
                     showDivider = true,
-                    trailing = { Mark(Glyph.ChevronRight, colors.onSurfaceVariant, 20.dp) },
+                    trailing = { PrismSwitch(checked = state.backgroundVideo, onCheckedChange = onBackgroundVideoChange) },
                 )
                 SettingsRow(
-                    Glyph.Folder, "原件管理", "查看和移出已导入媒体的原件", onCleanup,
+                    Glyph.Muted, "未连接耳机时视频静音", "没有耳机就不从扬声器外放，并在画面上提醒",
+                    onClick = { onMuteWithoutHeadphonesChange(!state.muteWithoutHeadphones) },
+                    showDivider = true,
+                    trailing = { PrismSwitch(checked = state.muteWithoutHeadphones, onCheckedChange = onMuteWithoutHeadphonesChange) },
+                )
+                if (pipSupported) {
+                    SettingsRow(
+                        Glyph.Pip, "自动小窗", "播放视频时回到桌面，画面缩成悬浮小窗",
+                        onClick = { onAutoPipChange(!state.autoPip) },
+                        showDivider = true,
+                        trailing = { PrismSwitch(checked = state.autoPip, onCheckedChange = onAutoPipChange) },
+                    )
+                }
+                SettingsRow(
+                    Glyph.Battery, "不限制后台运行",
+                    if (state.unrestricted) "已允许，系统不会在后台停止播放" else "部分手机会在后台停止播放，点按去允许",
+                    onUnrestricted,
                     trailing = {
-                        state.storage?.pendingSources?.takeIf { it > 0 }?.let { CountBadge("$it 项") }
-                        Spacer(Modifier.width(4.dp))
-                        Mark(Glyph.ChevronRight, colors.onSurfaceVariant, 20.dp)
+                        if (state.unrestricted) Mark(Glyph.Check, colors.primary, 20.dp) else Mark(Glyph.ChevronRight, colors.onSurfaceVariant, 20.dp)
                     },
                 )
             }
+            Text(
+                "播放视频时也可以点按播放栏里的小窗按钮。部分系统还需要在应用设置里允许「后台运行」或「自启动」。",
+                Modifier.padding(start = 8.dp, top = 8.dp),
+                color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
-        item(key = "playback-title") { SectionTitle("播放") }
-        item(key = "playback") {
-            Column {
-                SettingsGroup {
-                    SettingsRow(
-                        Glyph.Sound, "后台播放", "离开应用或锁屏后，视频继续播放声音",
-                        onClick = { onBackgroundVideoChange(!state.backgroundVideo) },
-                        showDivider = true,
-                        trailing = { PrismSwitch(checked = state.backgroundVideo, onCheckedChange = onBackgroundVideoChange) },
-                    )
-                    SettingsRow(
-                        Glyph.Muted, "未连接耳机时视频静音", "没有耳机就不从扬声器外放，并在画面上提醒",
-                        onClick = { onMuteWithoutHeadphonesChange(!state.muteWithoutHeadphones) },
-                        showDivider = true,
-                        trailing = { PrismSwitch(checked = state.muteWithoutHeadphones, onCheckedChange = onMuteWithoutHeadphonesChange) },
-                    )
-                    if (pipSupported) {
-                        SettingsRow(
-                            Glyph.Pip, "自动小窗", "播放视频时回到桌面，画面缩成悬浮小窗",
-                            onClick = { onAutoPipChange(!state.autoPip) },
-                            showDivider = true,
-                            trailing = { PrismSwitch(checked = state.autoPip, onCheckedChange = onAutoPipChange) },
-                        )
-                    }
-                    SettingsRow(
-                        Glyph.Battery, "不限制后台运行",
-                        if (state.unrestricted) "已允许，系统不会在后台停止播放" else "部分手机会在后台停止播放，点按去允许",
-                        onUnrestricted,
-                        trailing = {
-                            if (state.unrestricted) Mark(Glyph.Check, colors.primary, 20.dp) else Mark(Glyph.ChevronRight, colors.onSurfaceVariant, 20.dp)
-                        },
-                    )
-                }
-                Text(
-                    "播放视频时也可以点按播放栏里的小窗按钮。部分系统还需要在应用设置里允许「后台运行」或「自启动」。",
-                    Modifier.padding(start = 8.dp, top = 8.dp),
-                    color = colors.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-        item(key = "privacy-title") { SectionTitle("隐私锁") }
-        item(key = "privacy") {
-            Column {
-                SettingsGroup {
-                    SettingsRow(Glyph.Lock, "立即锁定", "锁定后只显示空白首页，仍可打开本机文件播放", onLockNow, showDivider = true)
-                    SettingsRow(
-                        Glyph.Shield, "离开应用时自动锁定", "切到其他应用或锁屏后锁定，后台音乐继续播放",
-                        onClick = { onAutoLockChange(!state.autoLock) },
-                        showDivider = true,
-                        trailing = { PrismSwitch(checked = state.autoLock, onCheckedChange = onAutoLockChange) },
-                    )
-                    if (state.biometricAvailable) {
-                        SettingsRow(
-                            Glyph.Fingerprint, "生物识别解锁", "唤出密码盘后可用指纹或面容解锁，不暴露空白首页",
-                            onClick = { onBiometricUnlockChange(!state.biometricUnlock) },
-                            showDivider = true,
-                            trailing = { PrismSwitch(checked = state.biometricUnlock, onCheckedChange = onBiometricUnlockChange) },
-                        )
-                    }
-                    SettingsRow(
-                        Glyph.Edit, "修改解锁密码",
-                        if (state.defaultPin) "正在使用默认密码 ${PrivacyLock.DEFAULT_PIN}" else "${state.pinLength} 位数字密码",
-                        onChangePin,
-                    )
-                }
-                Text(
-                    "解锁方法：在空白首页长按「媒体库」标题约 1 秒，再输入密码。锁定会停止媒体库里的播放，本机文件不受影响。",
-                    Modifier.padding(start = 8.dp, top = 8.dp),
-                    color = colors.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-        item(key = "backup-title") { SectionTitle("备份与恢复") }
-        item(key = "backup") {
-            Column {
-                BusyBanner(busy)
-                SettingsGroup {
-                    SettingsRow(
-                        Glyph.Shield, "备份媒体库", lastBackupLabel(state.lastBackupAt), onCreateBackup,
-                        enabled = busy == null && (state.storage?.mediaBytes ?: 0) > 0,
-                        showDivider = true,
-                    )
-                    SettingsRow(
-                        Glyph.Restore, "恢复备份", "把备份里的媒体追加到当前库", onRestoreBackup,
-                        enabled = busy == null,
-                    )
-                }
-                Text(
-                    "备份包含全部媒体及收藏、标签、封面、链接、时间标记和设置，用密码保护，可在另一部手机上恢复。",
-                    Modifier.padding(start = 8.dp, top = 8.dp),
-                    color = colors.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-        }
-        item(key = "about-title") { SectionTitle("关于") }
-        item(key = "about") {
+    }
+
+    val privacySection: @Composable () -> Unit = {
+        Column {
             SettingsGroup {
-                UpdateRow(state.update, onCheckUpdates, onOpenLink, showDivider = true)
+                SettingsRow(Glyph.Lock, "立即锁定", "锁定后只显示空白首页，仍可打开本机文件播放", onLockNow, showDivider = true)
                 SettingsRow(
-                    Glyph.External, "GitHub", "查看源代码和全部发行版",
-                    { onOpenLink("${ReleaseUpdates.PROJECT}/releases") },
+                    Glyph.Shield, "离开应用时自动锁定", "切到其他应用或锁屏后锁定，后台音乐继续播放",
+                    onClick = { onAutoLockChange(!state.autoLock) },
+                    showDivider = true,
+                    trailing = { PrismSwitch(checked = state.autoLock, onCheckedChange = onAutoLockChange) },
+                )
+                if (state.biometricAvailable) {
+                    SettingsRow(
+                        Glyph.Fingerprint, "生物识别解锁", "唤出密码盘后可用指纹或面容解锁，不暴露空白首页",
+                        onClick = { onBiometricUnlockChange(!state.biometricUnlock) },
+                        showDivider = true,
+                        trailing = { PrismSwitch(checked = state.biometricUnlock, onCheckedChange = onBiometricUnlockChange) },
+                    )
+                }
+                SettingsRow(
+                    Glyph.Edit, "修改解锁密码",
+                    if (state.defaultPin) "正在使用默认密码 ${PrivacyLock.DEFAULT_PIN}" else "${state.pinLength} 位数字密码",
+                    onChangePin,
                 )
             }
+            Text(
+                "解锁方法：在空白首页长按「媒体库」标题约 1 秒，再输入密码。锁定会停止媒体库里的播放，本机文件不受影响。",
+                Modifier.padding(start = 8.dp, top = 8.dp),
+                color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+
+    val backupSection: @Composable () -> Unit = {
+        Column {
+            BusyBanner(busy)
+            SettingsGroup {
+                SettingsRow(
+                    Glyph.Shield, "备份媒体库", lastBackupLabel(state.lastBackupAt), onCreateBackup,
+                    enabled = busy == null && (state.storage?.mediaBytes ?: 0) > 0,
+                    showDivider = true,
+                )
+                SettingsRow(
+                    Glyph.Restore, "恢复备份", "把备份里的媒体追加到当前库", onRestoreBackup,
+                    enabled = busy == null,
+                )
+            }
+            Text(
+                "备份包含全部媒体及收藏、标签、封面、链接、时间标记和设置，用密码保护，可在另一部手机上恢复。",
+                Modifier.padding(start = 8.dp, top = 8.dp),
+                color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+
+    val aboutSection: @Composable () -> Unit = {
+        SettingsGroup {
+            UpdateRow(state.update, onCheckUpdates, onOpenLink, showDivider = true)
+            SettingsRow(
+                Glyph.External, "GitHub", "查看源代码和全部发行版",
+                { onOpenLink("${ReleaseUpdates.PROJECT}/releases") },
+            )
+        }
+    }
+
+    SettingsScaffold(
+        title = "设置",
+        subtitle = null,
+        onBack = onBack,
+        list = rememberLazyListState(),
+        maxContentWidth = if (twoColumns) 1160.dp else 720.dp,
+    ) {
+        if (twoColumns) {
+            item(key = "tablet-bento") {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(22.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Column(Modifier.weight(0.96f)) {
+                        StorageCard(state.storage, state.loading, state.failed, onRefresh)
+                        SectionTitle("外观与主题")
+                        AppearanceCard(
+                            theme = theme,
+                            onModeChange = onThemeModeChange,
+                            onPaletteChange = onPaletteChange,
+                            onPureBlackChange = onPureBlackChange,
+                            onTintedSurfacesChange = onTintedSurfacesChange,
+                        )
+                        SectionTitle("隐私锁")
+                        privacySection()
+                    }
+                    Column(Modifier.weight(1.04f)) {
+                        SectionTitle("媒体库", Modifier.padding(top = 0.dp))
+                        librarySection()
+                        SectionTitle("播放")
+                        playbackSection()
+                        SectionTitle("备份与恢复")
+                        backupSection()
+                        SectionTitle("关于")
+                        aboutSection()
+                    }
+                }
+            }
+        } else {
+            item(key = "storage") { StorageCard(state.storage, state.loading, state.failed, onRefresh) }
+            item(key = "appearance-title") { SectionTitle("外观与主题") }
+            item(key = "appearance") {
+                AppearanceCard(
+                    theme = theme,
+                    onModeChange = onThemeModeChange,
+                    onPaletteChange = onPaletteChange,
+                    onPureBlackChange = onPureBlackChange,
+                    onTintedSurfacesChange = onTintedSurfacesChange,
+                )
+            }
+            item(key = "library-title") { SectionTitle("媒体库") }
+            item(key = "library") { librarySection() }
+            item(key = "playback-title") { SectionTitle("播放") }
+            item(key = "playback") { playbackSection() }
+            item(key = "privacy-title") { SectionTitle("隐私锁") }
+            item(key = "privacy") { privacySection() }
+            item(key = "backup-title") { SectionTitle("备份与恢复") }
+            item(key = "backup") { backupSection() }
+            item(key = "about-title") { SectionTitle("关于") }
+            item(key = "about") { aboutSection() }
         }
     }
 }
@@ -395,8 +448,11 @@ private fun SettingsScaffold(
     subtitle: String?,
     onBack: () -> Unit,
     list: LazyListState,
+    maxContentWidth: androidx.compose.ui.unit.Dp = 820.dp,
     content: LazyListScope.() -> Unit,
 ) {
+    val metrics = LocalWindowMetrics.current
+    val hPad = metrics.pagePadding.coerceAtLeast(16.dp)
     val header = rememberTopAppBarState()
     val behavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(header)
     val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0 } }
@@ -422,9 +478,9 @@ private fun SettingsScaffold(
         )
         Box(Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(
-                modifier = Modifier.fillMaxHeight().widthIn(max = 760.dp).fillMaxWidth().align(Alignment.TopCenter),
+                modifier = Modifier.fillMaxHeight().widthIn(max = maxContentWidth).fillMaxWidth().align(Alignment.TopCenter),
                 state = list,
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottom + 28.dp),
+                contentPadding = PaddingValues(start = hPad, end = hPad, top = 6.dp, bottom = bottom + 32.dp),
                 content = content,
             )
             FloatingListScrollbar(state = list, bottomPadding = bottom + 16.dp)
@@ -447,7 +503,7 @@ private fun StorageCard(storage: LibraryStorage?, loading: Boolean, failed: Bool
             if (storage == null) {
                 Box(Modifier.fillMaxWidth().height(132.dp), contentAlignment = Alignment.Center) {
                     when {
-                        failed -> FilledTonalButton(onClick = onRefresh) { Text("重试") }
+                        failed -> PrismTonalButton(onClick = onRefresh) { Text("重试") }
                         loading -> LoadingIndicator(Modifier.size(44.dp))
                     }
                 }
@@ -542,8 +598,8 @@ private fun UpdateRow(update: UpdateResult, onCheck: () -> Unit, onOpenLink: (St
             ) { current ->
                 when (current) {
                     1 -> LoadingIndicator(Modifier.size(40.dp))
-                    2 -> Button(onClick = { available?.let { onOpenLink(it.download) } }) { Text("下载更新") }
-                    else -> FilledTonalButton(onClick = onCheck) { Text("检查更新") }
+                    2 -> PrismButton(onClick = { available?.let { onOpenLink(it.download) } }) { Text("下载更新") }
+                    else -> PrismTonalButton(onClick = onCheck) { Text("检查更新") }
                 }
             }
         },
@@ -563,7 +619,7 @@ private fun BusyBanner(busy: String?) {
         Surface(
             color = colors.secondaryContainer,
             contentColor = colors.onSecondaryContainer,
-            shape = RoundedCornerShape(20.dp),
+            shape = SquircleShape(20.dp),
             modifier = Modifier.padding(bottom = 10.dp),
         ) {
             Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -613,7 +669,7 @@ internal fun SourceCleanupScreen(
         item(key = "intro") {
             Surface(
                 color = colors.secondaryContainer.copy(alpha = 0.55f),
-                shape = RoundedCornerShape(22.dp),
+                shape = SquircleShape(22.dp),
                 modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
             ) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -662,7 +718,7 @@ private fun groupShape(index: Int, count: Int): Shape {
 @Composable
 private fun EmptySources(state: SettingsState, onRefresh: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Surface(color = colors.groupContainer, shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+    Surface(color = colors.groupContainer, shape = SquircleShape(24.dp), modifier = Modifier.fillMaxWidth()) {
         Column(
             Modifier.padding(horizontal = 24.dp, vertical = 36.dp).fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -671,7 +727,7 @@ private fun EmptySources(state: SettingsState, onRefresh: () -> Unit) {
             when {
                 state.failed -> {
                     Text("无法载入原件列表", style = MaterialTheme.typography.titleMedium)
-                    FilledTonalButton(onClick = onRefresh) { Text("重新载入") }
+                    PrismTonalButton(onClick = onRefresh) { Text("重新载入") }
                 }
                 state.loading -> LoadingIndicator(Modifier.size(48.dp))
                 else -> {
@@ -703,7 +759,7 @@ private fun SourceRow(
     Surface(color = colors.groupContainer, shape = shape, modifier = modifier.fillMaxWidth().padding(bottom = 2.dp)) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(
-                Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)).background(colors.surfaceContainerHigh),
+                Modifier.size(52.dp).clip(SquircleShape(14.dp)).background(colors.surfaceContainerHigh),
                 contentAlignment = Alignment.Center,
             ) {
                 val bitmap = image
@@ -740,18 +796,18 @@ private fun SourceRow(
             }
             Spacer(Modifier.width(8.dp))
             if (source.writable) {
-                FilledTonalButton(
+                PrismTonalButton(
                     onClick = { onMove(source) },
                     enabled = enabled,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = colors.errorContainer, contentColor = colors.onErrorContainer,
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp),
+                    destructive = true,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
                 ) { Text("移出原件") }
             } else {
-                OutlinedButton(onClick = { onMove(source) }, enabled = enabled, contentPadding = PaddingValues(horizontal = 14.dp)) {
-                    Text("查找原件")
-                }
+                PrismOutlinedButton(
+                    onClick = { onMove(source) },
+                    enabled = enabled,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
+                ) { Text("查找原件") }
             }
         }
     }
@@ -814,7 +870,7 @@ internal fun DuplicatesScreen(
                         Spacer(Modifier.height(20.dp))
                         Text("查找内容完全相同的文件", style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(16.dp))
-                        FilledTonalButton(onClick = onScan) { Text("开始查找") }
+                        PrismTonalButton(onClick = onScan) { Text("开始查找") }
                     }
                 }
                 is DuplicateScan.Scanning -> item(key = "scanning") {
@@ -831,7 +887,7 @@ internal fun DuplicatesScreen(
                             Modifier.padding(top = 6.dp), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
                         )
                         Spacer(Modifier.height(20.dp))
-                        OutlinedButton(onClick = onCancel) { Text("停止") }
+                        PrismOutlinedButton(onClick = onCancel) { Text("停止") }
                     }
                 }
                 DuplicateScan.Failed -> item(key = "failed") {
@@ -840,7 +896,7 @@ internal fun DuplicatesScreen(
                         Spacer(Modifier.height(20.dp))
                         Text("暂时无法完成查找", style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(16.dp))
-                        FilledTonalButton(onClick = onScan) { Text("重试") }
+                        PrismTonalButton(onClick = onScan) { Text("重试") }
                     }
                 }
                 is DuplicateScan.Found -> if (groups.isEmpty()) {
@@ -854,7 +910,7 @@ internal fun DuplicatesScreen(
                                 color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
                             )
                             Spacer(Modifier.height(16.dp))
-                            OutlinedButton(onClick = onScan) { Text("重新查找") }
+                            PrismOutlinedButton(onClick = onScan) { Text("重新查找") }
                         }
                     }
                 } else {
@@ -901,13 +957,13 @@ internal fun DuplicatesScreen(
             enter = fadeIn() + scaleIn(spring(dampingRatio = 0.7f, stiffness = 500f), initialScale = 0.9f),
             exit = fadeOut() + scaleOut(targetScale = 0.9f),
         ) {
-            Button(
+            PrismButton(
                 onClick = { confirm = true },
                 enabled = busy == null,
-                colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError),
+                destructive = true,
                 modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().height(52.dp),
             ) {
-                Mark(Glyph.Trash, colors.onError, 18.dp)
+                Mark(Glyph.Trash, Color.White, 18.dp)
                 Spacer(Modifier.width(8.dp))
                 Text("删除 $removeCount 个重复项 · 释放 ${Formatter.formatShortFileSize(context, freed)}")
             }
@@ -943,15 +999,20 @@ private fun DuplicateRow(
     val image by produceState(remember(entry.id) { cachedThumbnail(entry) }, entry.id) {
         if (value == null) value = thumbnail(entry)
     }
+    val rowBg by androidx.compose.animation.animateColorAsState(
+        if (keep) colors.secondaryContainer else colors.groupContainer,
+        tween(180),
+        label = "dupRowBg",
+    )
     Surface(
         onClick = onKeep,
         enabled = enabled && !keep,
-        color = if (keep) colors.secondaryContainer else colors.groupContainer,
-        modifier = Modifier.fillMaxWidth(),
+        color = rowBg,
+        modifier = Modifier.fillMaxWidth().elasticPress(enabled = enabled && !keep, maxScale = 1.015f, pull = 2.dp),
     ) {
         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(
-                Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)).background(colors.surfaceContainerHigh),
+                Modifier.size(52.dp).clip(SquircleShape(14.dp)).background(colors.surfaceContainerHigh),
                 contentAlignment = Alignment.Center,
             ) {
                 val bitmap = image

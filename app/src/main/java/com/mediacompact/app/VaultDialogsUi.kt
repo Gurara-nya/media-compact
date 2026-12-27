@@ -96,19 +96,13 @@ internal fun RenameMediaDialog(
             }
         },
         confirmButton = {
-            Button(
+            PrismButton(
                 enabled = valid,
                 onClick = { if (onConfirm(fullName)) onDismiss() },
-                shape = CircleShape,
-                modifier = Modifier.height(44.dp),
             ) { Text("保存") }
         },
         dismissButton = {
-            FilledTonalButton(
-                onClick = onDismiss,
-                shape = CircleShape,
-                modifier = Modifier.height(44.dp),
-            ) { Text("取消") }
+            PrismTonalButton(onClick = onDismiss) { Text("取消") }
         },
     )
 }
@@ -180,19 +174,13 @@ internal fun BatchRenameDialog(
             }
         },
         confirmButton = {
-            Button(
+            PrismButton(
                 enabled = valid,
                 onClick = { if (onConfirm(trimmed, startNum)) onDismiss() },
-                shape = CircleShape,
-                modifier = Modifier.height(44.dp),
             ) { Text("批量重命名") }
         },
         dismissButton = {
-            FilledTonalButton(
-                onClick = onDismiss,
-                shape = CircleShape,
-                modifier = Modifier.height(44.dp),
-            ) { Text("取消") }
+            PrismTonalButton(onClick = onDismiss) { Text("取消") }
         },
     )
 }
@@ -230,6 +218,7 @@ internal fun IncomingShareSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetMaxWidth = 560.dp,
         shape = SquircleShape(topStart = 30.dp, topEnd = 30.dp, bottomEnd = 0.dp, bottomStart = 0.dp),
         containerColor = colors.surfaceContainerLow,
     ) {
@@ -281,9 +270,15 @@ internal fun IncomingShareSheet(
                 keyboardActions = KeyboardActions(onDone = { addNewTag() }),
                 trailingIcon = {
                     val ready = mediaTag(newTagInput) != null
-                    IconButton(onClick = ::addNewTag, enabled = ready) {
-                        Mark(Glyph.Add, if (ready) colors.primary else colors.onSurfaceVariant, 20.dp, "添加标签")
-                    }
+                    IconAction(
+                        Glyph.Add,
+                        "添加标签",
+                        ::addNewTag,
+                        enabled = ready,
+                        tint = if (ready) colors.primary else colors.onSurfaceVariant,
+                        size = 40.dp,
+                        iconSize = 20.dp,
+                    )
                 },
                 shape = SquircleShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
@@ -304,21 +299,19 @@ internal fun IncomingShareSheet(
             )
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                FilledTonalButton(
+                PrismTonalButton(
                     onClick = onPlayOnly,
-                    shape = CircleShape,
                     modifier = Modifier.weight(1f).height(48.dp),
                 ) {
                     Mark(Glyph.Play, colors.onSecondaryContainer, 18.dp)
                     Spacer(Modifier.width(6.dp))
                     Text("仅临时播放")
                 }
-                Button(
+                PrismButton(
                     enabled = linkValid,
                     onClick = {
                         onImport(marked, selectedTags.toList(), linkInput.takeIf { it.isNotBlank() })
                     },
-                    shape = CircleShape,
                     modifier = Modifier.weight(1.25f).height(48.dp),
                 ) {
                     Mark(Glyph.Shield, colors.onPrimary, 18.dp)

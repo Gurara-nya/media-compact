@@ -105,12 +105,7 @@ internal fun LabelFilters(
     onDeleteTag: (MediaTag) -> Unit,
 ) {
     var tagsOpen by remember { mutableStateOf(false) }
-    val colors = MaterialTheme.colorScheme
     val haptics = LocalHapticFeedback.current
-    val chipColors = FilterChipDefaults.filterChipColors(
-        selectedContainerColor = colors.secondaryContainer,
-        selectedLabelColor = colors.onSecondaryContainer,
-    )
     val scrollState = rememberScrollState()
     Row(
         Modifier
@@ -147,35 +142,25 @@ internal fun LabelFilters(
         horizontalArrangement = Arrangement.spacedBy(7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        FilterChip(
+        PrismChip(
+            label = "分区",
             selected = state.grouped,
+            leadingGlyph = Glyph.Sections,
+            stateDescriptionText = if (state.grouped) "按标签分区" else "不分区",
             onClick = {
                 haptics.performHapticFeedback(if (state.grouped) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
                 model.setGrouped(!state.grouped)
             },
-            label = { Text("分区") },
-            leadingIcon = {
-                Mark(Glyph.Sections, if (state.grouped) colors.onSecondaryContainer else colors.onSurfaceVariant, 16.dp)
-            },
-            shape = CircleShape,
-            colors = chipColors,
-            modifier = Modifier.elasticPress(maxScale = 1.05f, pull = 2.dp)
-                .semantics { stateDescription = if (state.grouped) "按标签分区" else "不分区" },
         )
         Box {
             val tagged = state.selectedTag != null
-            FilterChip(
+            PrismChip(
+                label = state.selectedTag?.let { "标签 · ${it.name}" } ?: "标签",
                 selected = tagged,
                 enabled = state.catalogTags.isNotEmpty(),
+                leadingGlyph = Glyph.Tag,
+                chevronExpanded = tagsOpen,
                 onClick = { tagsOpen = true },
-                label = {
-                    Text(state.selectedTag?.let { "标签 · ${it.name}" } ?: "标签", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                },
-                leadingIcon = { Mark(Glyph.Tag, if (tagged) colors.onSecondaryContainer else colors.onSurfaceVariant, 16.dp) },
-                trailingIcon = { Mark(Glyph.ChevronDown, if (tagged) colors.onSecondaryContainer else colors.onSurfaceVariant, 16.dp) },
-                shape = CircleShape,
-                colors = chipColors,
-                modifier = Modifier.elasticPress(enabled = state.catalogTags.isNotEmpty(), maxScale = 1.05f, pull = 2.dp),
             )
             val entries = buildList {
                 add(
@@ -221,33 +206,33 @@ internal fun LabelFilters(
                 entries = entries,
             )
         }
-        FilterChip(
+        PrismChip(
+            label = "继续播放",
             selected = state.inProgressOnly,
+            leadingGlyph = Glyph.Play,
+            leadingSize = 14.dp,
             onClick = {
                 haptics.performHapticFeedback(if (state.inProgressOnly) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
                 model.toggleInProgressOnly()
             },
-            label = { Text("继续播放") },
-            leadingIcon = {
-                Mark(Glyph.Play, if (state.inProgressOnly) colors.onSecondaryContainer else colors.onSurfaceVariant, 14.dp)
-            },
-            shape = CircleShape,
-            colors = chipColors,
-            modifier = Modifier.elasticPress(maxScale = 1.05f, pull = 2.dp),
         )
-        FilterChip(
+        PrismChip(
+            label = "带链接",
             selected = state.withLinkOnly,
+            leadingGlyph = Glyph.Link,
             onClick = {
                 haptics.performHapticFeedback(if (state.withLinkOnly) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
                 model.toggleWithLinkOnly()
             },
-            label = { Text("带链接") },
-            leadingIcon = {
-                Mark(Glyph.Link, if (state.withLinkOnly) colors.onSecondaryContainer else colors.onSurfaceVariant, 15.dp)
+        )
+        PrismChip(
+            label = "无标签",
+            selected = state.untaggedOnly,
+            leadingGlyph = Glyph.Image,
+            onClick = {
+                haptics.performHapticFeedback(if (state.untaggedOnly) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
+                model.toggleUntaggedOnly()
             },
-            shape = CircleShape,
-            colors = chipColors,
-            modifier = Modifier.elasticPress(maxScale = 1.05f, pull = 2.dp),
         )
     }
 }
@@ -277,10 +262,13 @@ internal fun QuickTagBar(
     val colors = MaterialTheme.colorScheme
     val favorites = coverage(selected.count { it.marked }, selected.size)
     Surface(
-        modifier = modifier.fillMaxWidth().widthIn(max = 680.dp),
-        shape = RoundedCornerShape(28.dp),
-        color = colors.surfaceContainerHigh,
-        shadowElevation = 10.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .widthIn(max = 680.dp)
+            .border(0.8.dp, colors.hairlineDivider, SquircleShape(28.dp)),
+        shape = SquircleShape(28.dp),
+        color = colors.floatingContainer,
+        shadowElevation = 12.dp,
     ) {
         Column(Modifier.padding(top = 12.dp, bottom = 12.dp)) {
             Row(Modifier.padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -404,16 +392,11 @@ internal fun TagToggle(
 @Composable
 private fun CoverChip(pictures: Int, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    val haptics = LocalHapticFeedback.current
-    Row(
-        Modifier.clip(CircleShape)
-            .background(colors.tertiaryContainer)
-            .clickable(role = Role.Button, onClickLabel = "把所选图片设为视频封面") {
-                haptics.performHapticFeedback(HapticFeedbackType.Confirm)
-                onClick()
-            }
-            .padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    PrismTonalButton(
+        onClick = onClick,
+        containerColor = colors.tertiaryContainer,
+        contentColor = colors.onTertiaryContainer,
+        contentPadding = PaddingValues(start = 12.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
     ) {
         Mark(Glyph.Stack, colors.onTertiaryContainer, 16.dp)
         Spacer(Modifier.width(6.dp))
@@ -424,12 +407,10 @@ private fun CoverChip(pictures: Int, onClick: () -> Unit) {
 @Composable
 private fun NewTagChip(onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Row(
-        Modifier.clip(CircleShape)
-            .border(1.dp, colors.primary.copy(alpha = 0.5f), CircleShape)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    PrismOutlinedButton(
+        onClick = onClick,
+        borderColor = colors.primary.copy(alpha = 0.5f),
+        contentPadding = PaddingValues(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
     ) {
         Mark(Glyph.Add, colors.primary, 16.dp)
         Spacer(Modifier.width(6.dp))
@@ -456,8 +437,9 @@ internal fun TagNameDialog(
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     AlertDialog(
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(30.dp),
-        containerColor = colors.surfaceContainerHigh,
+        modifier = Modifier.widthIn(max = 460.dp).elasticPress(maxScale = 1.015f, pull = 3.dp),
+        shape = SquircleShape(PrismCorner.Alert),
+        containerColor = colors.floatingContainer,
         icon = { GlyphBadge(Glyph.Tag, colors.primary, size = 52.dp, iconSize = 26.dp) },
         title = { Text(title) },
         text = {
@@ -472,13 +454,13 @@ internal fun TagNameDialog(
                     supportingText = if (invalid) {{ Text("请输入 1–64 个字符的标签") }} else null,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { if (changed) onConfirm(input) }),
-                    shape = RoundedCornerShape(16.dp),
+                    shape = SquircleShape(16.dp),
                     modifier = Modifier.fillMaxWidth().focusRequester(focus),
                 )
             }
         },
-        confirmButton = { TextButton(enabled = changed, onClick = { onConfirm(input) }) { Text(confirm) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        confirmButton = { PrismButton(enabled = changed, onClick = { onConfirm(input) }) { Text(confirm) } },
+        dismissButton = { PrismTonalButton(onClick = onDismiss) { Text("取消") } },
     )
 }
 
@@ -511,8 +493,13 @@ internal fun TagSheet(
     fun saveLink() {
         if (linkValid && linkChanged) onLink(linkInput)
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = colors.surfaceContainerLow) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetMaxWidth = 560.dp,
+        shape = SquircleShape(topStart = 30.dp, topEnd = 30.dp, bottomEnd = 0.dp, bottomStart = 0.dp),
+        containerColor = colors.surfaceContainerLow,
+    ) {
         Column(
             Modifier.fillMaxWidth().navigationBarsPadding().heightIn(max = 560.dp).verticalScroll(rememberScrollState())
                 .padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
@@ -542,11 +529,17 @@ internal fun TagSheet(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { create() }),
                 trailingIcon = {
-                    IconButton(onClick = ::create, enabled = typed != null) {
-                        Mark(Glyph.Add, if (typed != null) colors.primary else colors.onSurfaceVariant, 20.dp, "添加标签")
-                    }
+                    IconAction(
+                        Glyph.Add,
+                        "添加标签",
+                        ::create,
+                        enabled = typed != null,
+                        tint = if (typed != null) colors.primary else colors.onSurfaceVariant,
+                        size = 40.dp,
+                        iconSize = 20.dp,
+                    )
                 },
-                shape = RoundedCornerShape(16.dp),
+                shape = SquircleShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
@@ -561,11 +554,17 @@ internal fun TagSheet(
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { saveLink() }),
                 trailingIcon = {
-                    IconButton(onClick = ::saveLink, enabled = linkValid && linkChanged) {
-                        Mark(Glyph.Check, if (linkValid && linkChanged) colors.primary else colors.onSurfaceVariant, 20.dp, "保存链接")
-                    }
+                    IconAction(
+                        Glyph.Check,
+                        "保存链接",
+                        ::saveLink,
+                        enabled = linkValid && linkChanged,
+                        tint = if (linkValid && linkChanged) colors.primary else colors.onSurfaceVariant,
+                        size = 40.dp,
+                        iconSize = 20.dp,
+                    )
                 },
-                shape = RoundedCornerShape(16.dp),
+                shape = SquircleShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -601,12 +600,9 @@ internal fun EditTimeMarker(marker: TimeMarker?, timeMs: Long, onDismiss: () -> 
             }
         },
         confirmButton = {
-            androidx.compose.material3.Button(
-                onClick = { if (onSave(label)) onDismiss() },
-                shape = CircleShape,
-            ) { Text("保存标记") }
+            PrismButton(onClick = { if (onSave(label)) onDismiss() }) { Text("保存标记") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { PrismTonalButton(onClick = onDismiss) { Text("取消") } },
     )
 }
 
@@ -624,6 +620,7 @@ internal fun TimeMarkerList(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetMaxWidth = 560.dp,
         shape = SquircleShape(topStart = 30.dp, topEnd = 30.dp, bottomEnd = 0.dp, bottomStart = 0.dp),
         containerColor = colors.surfaceContainerLow,
     ) {
@@ -645,10 +642,7 @@ internal fun TimeMarkerList(
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                androidx.compose.material3.FilledTonalButton(
-                    onClick = onAdd,
-                    shape = CircleShape,
-                ) {
+                PrismTonalButton(onClick = onAdd) {
                     Mark(Glyph.Add, colors.onSecondaryContainer, 17.dp)
                     Spacer(Modifier.width(6.dp))
                     Text("记当前点")
@@ -681,12 +675,8 @@ internal fun TimeMarkerList(
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                IconButton(onClick = { onEdit(marker) }) {
-                                    Mark(Glyph.Edit, colors.onSurfaceVariant, 18.dp, "编辑时间标记")
-                                }
-                                IconButton(onClick = { onDelete(marker) }) {
-                                    Mark(Glyph.Trash, colors.destructive, 18.dp, "删除时间标记")
-                                }
+                                IconAction(Glyph.Edit, "编辑时间标记", { onEdit(marker) }, tint = colors.onSurfaceVariant, size = 38.dp, iconSize = 18.dp)
+                                IconAction(Glyph.Trash, "删除时间标记", { onDelete(marker) }, tint = colors.destructive, size = 38.dp, iconSize = 18.dp)
                             }
                             if (idx < markers.lastIndex) {
                                 SettingsGroupDivider(insetStart = 16.dp)

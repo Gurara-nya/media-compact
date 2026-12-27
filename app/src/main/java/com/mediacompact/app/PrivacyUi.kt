@@ -165,6 +165,8 @@ internal fun DecoyHome(
     val haptics = LocalHapticFeedback.current
     val context = LocalContext.current
     val density = LocalDensity.current
+    val metrics = LocalWindowMetrics.current
+    val useRail = metrics.useNavigationRail
     val local by model.local.collectAsState()
     val music by model.music.state.collectAsState()
     var padOpen by remember { mutableStateOf(false) }
@@ -217,139 +219,186 @@ internal fun DecoyHome(
         runCatching { picker.launch(LocalFiles.picker()) }.onFailure { model.endExternal() }
     }
 
+    val secretHoldModifier = Modifier.pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false)
+            var released = false
+            withTimeoutOrNull(1_000) {
+                waitForUpOrCancellation()
+                released = true
+            }
+            if (!released) {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                padOpen = true
+            }
+        }
+    }
+
     SharedTransitionLayout(Modifier.fillMaxSize().background(colors.background)) {
         CompositionLocalProvider(LocalSharedTransition provides this) {
             Box(Modifier.fillMaxSize()) {
-                Column(
+                Row(
                     Modifier.fillMaxSize()
                         .graphicsLayer {
                             scaleX = depth
                             scaleY = depth
                         }
                         .blur(blur)
-                        .then(if (viewerOpen || padOpen) Modifier.clearAndSetSemantics { } else Modifier)
-                        .windowInsetsPadding(
-                            WindowInsets.navigationBarsIgnoringVisibility.union(WindowInsets.displayCutout).only(WindowInsetsSides.Horizontal),
-                        )
-                        .nestedScroll(behavior.nestedScrollConnection),
+                        .then(if (viewerOpen || padOpen) Modifier.clearAndSetSemantics { } else Modifier),
                 ) {
-                    CollapsingHeader(
-                        state = header,
-                        title = "媒体库",
-                        subtitle = "${local.items.size} 项 · ${Formatter.formatShortFileSize(context, local.items.sumOf { it.bytes })}",
-                        titleContent = {
-                            Text(
-                                "媒体库",
-                                style = MaterialTheme.typography.headlineLarge,
-                                modifier = Modifier.pointerInput(Unit) {
-                                    awaitEachGesture {
-                                        awaitFirstDown(requireUnconsumed = false)
-                                        var released = false
-                                        withTimeoutOrNull(1_000) {
-                                            waitForUpOrCancellation()
-                                            released = true
-                                        }
-                                        if (!released) {
-                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            padOpen = true
-                                        }
-                                    }
-                                },
+                    if (useRail) {
+                        PrismNavigationRail(
+                            title = "媒体库",
+                            subtitle = "${local.items.size} 项 · ${Formatter.formatShortFileSize(context, local.items.sumOf { it.bytes })}",
+                            expandedSidebar = metrics.useExpandedSidebar,
+                            selectedFilter = filter,
+                            onSelectFilter = { tab = it.ordinal },
+                            fabGlyph = Glyph.Folder,
+                            fabLabel = "打开文件",
+                            fabVisible = !typing && !viewerOpen,
+                            onFabClick = ::openFiles,
+                            titleModifier = secretHoldModifier,
+                            extraBottomAction = if (local.items.isNotEmpty()) {
+                                { IconAction(Glyph.Close, "清空打开记录", model::forgetLocal) }
+                            } else null,
+                        )
+                    }
+                    val heroTitle = if (metrics.useExpandedSidebar) {
+                        if (filter == MediaFilter.All) "全部媒体" else filter.label
+                    } else {
+                        "媒体库"
+                    }
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxSize()
+                            .windowInsetsPadding(
+                                WindowInsets.navigationBarsIgnoringVisibility.union(WindowInsets.displayCutout).only(
+                                    if (useRail) WindowInsetsSides.End else WindowInsetsSides.Horizontal,
+                                ),
                             )
-                        },
-                        pinned = {
-                            Row(Modifier.fillMaxSize().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Spacer(Modifier.weight(1f))
-                                AnimatedVisibility(
-                                    visible = local.items.isNotEmpty(),
-                                    enter = fadeIn() + scaleIn(initialScale = 0.6f),
-                                    exit = fadeOut() + scaleOut(targetScale = 0.6f),
-                                ) { IconAction(Glyph.Close, "清空打开记录", model::forgetLocal) }
-                            }
-                        },
-                        below = {
-                            Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp)) {
-                                SegmentedTabs(MediaFilter.entries.map { it.label }, tab, { tab = it })
-                            }
-                        },
-                    )
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                        AnimatedContent(
-                            targetState = shown.isEmpty(),
-                            transitionSpec = { fadeIn(tween(280, delayMillis = 40)) togetherWith fadeOut(tween(180)) },
-                            modifier = Modifier.fillMaxSize(),
-                            label = "decoyContent",
-                        ) { empty ->
-                            if (empty) {
-                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                    Column(
-                                        Modifier.padding(horizontal = 32.dp).padding(bottom = 120.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                    ) {
-                                        FloatingCards()
-                                        Spacer(Modifier.height(24.dp))
-                                        Text(
-                                            if (filter == MediaFilter.Favorites) "还没有收藏" else "还没有媒体",
-                                            style = MaterialTheme.typography.titleLarge,
-                                        )
-                                        Text(
-                                            "点按「打开文件」，直接播放本机的视频、音乐和图片。", Modifier.padding(top = 8.dp).widthIn(max = 300.dp),
-                                            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,
-                                        )
-                                    }
-                                }
-                            } else {
-                                LazyVerticalGrid(
-                                    columns = GridCells.Adaptive(112.dp),
-                                    state = grid,
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(
-                                        start = 10.dp, end = 10.dp, top = 2.dp,
-                                        bottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding() +
-                                            if (track != null) 184.dp else 104.dp,
-                                    ),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                            .nestedScroll(behavior.nestedScrollConnection),
+                    ) {
+                        CollapsingHeader(
+                            state = header,
+                            title = heroTitle,
+                            subtitle = "${local.items.size} 项 · ${Formatter.formatShortFileSize(context, local.items.sumOf { it.bytes })}",
+                            titleContent = {
+                                AnimatedContent(
+                                    targetState = heroTitle,
+                                    transitionSpec = {
+                                        (slideInVertically(tween(260, easing = Motion.EmphasizedDecelerate)) { it / 2 } + fadeIn(tween(200))) togetherWith
+                                            (slideOutVertically(tween(180)) { -it / 2 } + fadeOut(tween(120))) using SizeTransform(clip = false)
+                                    },
+                                    label = "decoyTitle",
                                 ) {
-                                    items(shown, key = { it.id }, contentType = { "media" }) { entry ->
-                                        MediaTile(
-                                            entry = entry,
-                                            model = model,
-                                            corner = 14.dp,
-                                            selected = false,
-                                            selecting = false,
-                                            hidden = entry.id == local.opened?.id,
-                                            registry = null,
-                                            tileKey = entry.id,
-                                            introDelay = -1,
-                                            nowPlaying = entry.id == track?.id,
-                                            playing = music.playing,
-                                            onClick = {
-                                                model.showLocal(entry)
-                                                if (entry.audio) playerOpen = true
-                                            },
-                                            onLongPress = null,
-                                            modifier = Modifier.animateItem(),
-                                        )
+                                    Text(
+                                        it,
+                                        style = MaterialTheme.typography.headlineLarge,
+                                        maxLines = 1,
+                                        modifier = secretHoldModifier,
+                                    )
+                                }
+                            },
+                            pinned = {
+                                Row(Modifier.fillMaxSize().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Spacer(Modifier.weight(1f))
+                                    AnimatedVisibility(
+                                        visible = local.items.isNotEmpty() && !useRail,
+                                        enter = fadeIn() + scaleIn(initialScale = 0.6f),
+                                        exit = fadeOut() + scaleOut(targetScale = 0.6f),
+                                    ) { IconAction(Glyph.Close, "清空打开记录", model::forgetLocal) }
+                                }
+                            },
+                            below = if (useRail) null else {
+                                {
+                                    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp)) {
+                                        SegmentedTabs(MediaFilter.entries.map { it.label }, tab, { tab = it })
+                                    }
+                                }
+                            },
+                        )
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            AnimatedContent(
+                                targetState = shown.isEmpty(),
+                                transitionSpec = { fadeIn(tween(280, delayMillis = 40)) togetherWith fadeOut(tween(180)) },
+                                modifier = Modifier.fillMaxSize(),
+                                label = "decoyContent",
+                            ) { empty ->
+                                if (empty) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        Column(
+                                            Modifier.padding(horizontal = 32.dp).padding(bottom = if (useRail) 48.dp else 120.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                        ) {
+                                            FloatingCards()
+                                            Spacer(Modifier.height(24.dp))
+                                            Text(
+                                                if (filter == MediaFilter.Favorites) "还没有收藏" else "还没有媒体",
+                                                style = MaterialTheme.typography.titleLarge,
+                                            )
+                                            Text(
+                                                "点按「打开文件」，直接播放本机的视频、音乐和图片。",
+                                                Modifier.padding(top = 8.dp).widthIn(max = 320.dp),
+                                                color = colors.onSurfaceVariant,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                textAlign = TextAlign.Center,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Adaptive(if (useRail) 148.dp else 112.dp),
+                                        state = grid,
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentPadding = PaddingValues(
+                                            start = metrics.pagePadding,
+                                            end = metrics.pagePadding,
+                                            top = 4.dp,
+                                            bottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding() +
+                                                if (track != null) 184.dp else 104.dp,
+                                        ),
+                                        horizontalArrangement = Arrangement.spacedBy(if (useRail) 8.dp else 4.dp),
+                                        verticalArrangement = Arrangement.spacedBy(if (useRail) 8.dp else 4.dp),
+                                    ) {
+                                        items(shown, key = { it.id }, contentType = { "media" }) { entry ->
+                                            MediaTile(
+                                                entry = entry,
+                                                model = model,
+                                                corner = if (useRail) 16.dp else 14.dp,
+                                                selected = false,
+                                                selecting = false,
+                                                hidden = entry.id == local.opened?.id,
+                                                registry = null,
+                                                tileKey = entry.id,
+                                                introDelay = -1,
+                                                nowPlaying = entry.id == track?.id,
+                                                playing = music.playing,
+                                                onClick = {
+                                                    model.showLocal(entry)
+                                                    if (entry.audio) playerOpen = true
+                                                },
+                                                onLongPress = null,
+                                                modifier = Modifier.animateItem(),
+                                            )
+                                        }
                                     }
                                 }
                             }
-                        }
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = !typing && !viewerOpen,
-                            modifier = Modifier.align(Alignment.BottomEnd).navigationBarsPadding()
-                                .padding(end = 16.dp, bottom = if (track != null) 96.dp else 16.dp),
-                            enter = scaleIn(spring(dampingRatio = 0.6f, stiffness = 500f), initialScale = 0.4f) + fadeIn(),
-                            exit = scaleOut(tween(160), targetScale = 0.4f) + fadeOut(tween(120)),
-                        ) {
-                            ExtendedFloatingActionButton(
-                                text = { Text("打开文件", style = MaterialTheme.typography.labelLarge) },
-                                icon = { Mark(Glyph.Folder, colors.onPrimary, 22.dp, "打开文件") },
-                                onClick = ::openFiles,
-                                expanded = !local.loading,
-                                containerColor = colors.primary,
-                                contentColor = colors.onPrimary,
-                            )
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = !typing && !viewerOpen && !useRail,
+                                modifier = Modifier.align(Alignment.BottomEnd).navigationBarsPadding()
+                                    .padding(end = 16.dp, bottom = if (track != null) 96.dp else 16.dp),
+                                enter = scaleIn(spring(dampingRatio = 0.6f, stiffness = 500f), initialScale = 0.4f) + fadeIn(),
+                                exit = scaleOut(tween(160), targetScale = 0.4f) + fadeOut(tween(120)),
+                            ) {
+                                PrismFab(
+                                    glyph = Glyph.Folder,
+                                    label = "打开文件",
+                                    onClick = ::openFiles,
+                                    expanded = !local.loading,
+                                )
+                            }
                         }
                     }
                 }
@@ -415,15 +464,25 @@ internal fun DecoyHome(
                             .clearAndSetSemantics { },
                     )
                 }
+                val floatingPad = metrics.isTabletOrWide
                 AnimatedVisibility(
                     visible = padOpen,
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                    enter = slideInVertically(spring(dampingRatio = 0.86f, stiffness = 380f)) { it } + fadeIn(tween(160)),
-                    exit = slideOutVertically(tween(260, easing = Motion.EmphasizedAccelerate)) { it } + fadeOut(tween(200)),
+                    modifier = Modifier.align(if (floatingPad) Alignment.Center else Alignment.BottomCenter),
+                    enter = if (floatingPad) {
+                        scaleIn(spring(dampingRatio = 0.78f, stiffness = 420f), initialScale = 0.88f) + fadeIn(tween(160))
+                    } else {
+                        slideInVertically(spring(dampingRatio = 0.86f, stiffness = 380f)) { it } + fadeIn(tween(160))
+                    },
+                    exit = if (floatingPad) {
+                        scaleOut(tween(180), targetScale = 0.9f) + fadeOut(tween(160))
+                    } else {
+                        slideOutVertically(tween(260, easing = Motion.EmphasizedAccelerate)) { it } + fadeOut(tween(200))
+                    },
                 ) {
                     PinPad(
                         pinLength = pinLength,
                         biometricEnabled = model.biometricActive,
+                        floatingCard = floatingPad,
                         waitSeconds = waitSeconds,
                         onUnlock = onUnlock,
                         onBiometricUnlock = model::unlockWithBiometric,
@@ -440,6 +499,7 @@ internal fun DecoyHome(
 private fun PinPad(
     pinLength: Int,
     biometricEnabled: Boolean,
+    floatingCard: Boolean,
     waitSeconds: () -> Int,
     onUnlock: suspend (CharArray) -> UnlockResult,
     onBiometricUnlock: () -> UnlockResult,
@@ -534,18 +594,27 @@ private fun PinPad(
         if (digits.size == pinLength) submit()
     }
 
+    val compactPadHeight = LocalWindowMetrics.current.height < 640.dp
+    val keySize = if (compactPadHeight) 60.dp else 72.dp
+    val rowGap = if (compactPadHeight) 8.dp else 14.dp
     Surface(
-        modifier = Modifier.fillMaxWidth().widthIn(max = 520.dp),
-        shape = SquircleShape(topStart = 32.dp, topEnd = 32.dp, bottomEnd = 0.dp, bottomStart = 0.dp),
-        color = colors.surfaceContainerLow,
-        shadowElevation = 14.dp,
+        modifier = Modifier
+            .then(if (floatingCard) Modifier.padding(20.dp).widthIn(max = 420.dp) else Modifier.widthIn(max = 520.dp))
+            .fillMaxWidth(),
+        shape = if (floatingCard) SquircleShape(34.dp) else SquircleShape(topStart = 32.dp, topEnd = 32.dp, bottomEnd = 0.dp, bottomStart = 0.dp),
+        color = if (floatingCard) colors.floatingContainer else colors.surfaceContainerLow,
+        shadowElevation = if (floatingCard) 24.dp else 14.dp,
     ) {
         Column(
-            Modifier.navigationBarsPadding().padding(start = 28.dp, end = 28.dp, top = 12.dp, bottom = 20.dp),
+            Modifier
+                .then(if (floatingCard) Modifier else Modifier.navigationBarsPadding())
+                .padding(start = 28.dp, end = 28.dp, top = if (compactPadHeight) 14.dp else 16.dp, bottom = if (compactPadHeight) 14.dp else 22.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Box(Modifier.size(width = 36.dp, height = 4.dp).clip(CircleShape).background(colors.outlineVariant))
-            Spacer(Modifier.height(20.dp))
+            if (!floatingCard) {
+                Box(Modifier.size(width = 36.dp, height = 4.dp).clip(CircleShape).background(colors.outlineVariant))
+                Spacer(Modifier.height(16.dp))
+            }
             AnimatedContent(
                 targetState = unlocked,
                 transitionSpec = {
@@ -554,11 +623,11 @@ private fun PinPad(
                 },
                 label = "padBadge",
             ) { open ->
-                GlyphBadge(if (open) Glyph.Unlock else Glyph.Lock, colors.primary, size = 56.dp, iconSize = 28.dp)
+                GlyphBadge(if (open) Glyph.Unlock else Glyph.Lock, colors.primary, size = if (compactPadHeight) 46.dp else 56.dp, iconSize = if (compactPadHeight) 23.dp else 28.dp)
             }
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(if (compactPadHeight) 8.dp else 12.dp))
             Text("输入密码", style = MaterialTheme.typography.titleLarge)
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(if (compactPadHeight) 12.dp else 18.dp))
             Row(
                 Modifier.offset {
                     // A decaying wobble: three swings that settle back to the middle.
@@ -573,7 +642,7 @@ private fun PinPad(
                     PinDot(filled = index < digits.size, unlocked = unlocked, error = wrong)
                 }
             }
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(if (compactPadHeight) 6.dp else 10.dp))
             AnimatedContent(
                 targetState = when {
                     wait > 0 -> "尝试次数过多，请 $wait 秒后再试"
@@ -585,27 +654,28 @@ private fun PinPad(
             ) {
                 Text(it, color = if (wait > 0 || wrong) colors.error else colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             }
-            Spacer(Modifier.height(16.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Spacer(Modifier.height(if (compactPadHeight) 8.dp else 14.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(rowGap)) {
                 listOf("123", "456", "789").forEach { row ->
                     Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-                        row.forEach { digit -> PadKey(digit.toString(), null, digit.toString()) { press(digit) } }
+                        row.forEach { digit -> PadKey(digit.toString(), null, digit.toString(), size = keySize) { press(digit) } }
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
                     val showBioKey = biometricEnabled && wait == 0
                     if (showBioKey) {
-                        PadKey(null, Glyph.Fingerprint, "指纹或面容解锁", subtle = false, onClick = ::triggerBiometric)
+                        PadKey(null, Glyph.Fingerprint, "指纹或面容解锁", subtle = false, size = keySize, onClick = ::triggerBiometric)
                     } else {
-                        PadKey(null, Glyph.Close, "关闭", subtle = true, onClick = onClose)
+                        PadKey(null, Glyph.Close, "关闭", subtle = true, size = keySize, onClick = onClose)
                     }
-                    PadKey("0", null, "0") { press('0') }
+                    PadKey("0", null, "0", size = keySize) { press('0') }
                     val rightCloses = showBioKey && digits.isEmpty()
                     PadKey(
                         label = null,
                         glyph = if (rightCloses) Glyph.Close else Glyph.Backspace,
                         description = if (rightCloses) "关闭" else "删除",
                         subtle = true,
+                        size = keySize,
                     ) {
                         if (rightCloses) {
                             onClose()
@@ -664,7 +734,8 @@ private fun PadKey(
     val colors = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.86f else 1f, spring(dampingRatio = 0.5f, stiffness = 700f), label = "keyScale")
+    val scale by animateFloatAsState(if (pressed) 0.90f else 1f, spring(dampingRatio = 0.5f, stiffness = 700f), label = "keyScale")
+    val corner by animateDpAsState(if (pressed) size * 0.30f else size / 2f, spring(dampingRatio = 0.65f, stiffness = 560f), label = "keyCorner")
     val fill by animateColorAsState(
         when {
             pressed -> colors.primaryContainer
@@ -675,11 +746,12 @@ private fun PadKey(
     )
     Box(
         Modifier.size(size)
+            .elasticPress(maxScale = 1.07f, pull = 2.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
-            .clip(CircleShape)
+            .clip(SquircleShape(corner))
             .background(fill)
             .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = description },
@@ -720,6 +792,7 @@ internal fun ChangePinDialog(onDismiss: () -> Unit, onConfirm: (CharArray, CharA
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.widthIn(max = 460.dp).elasticPress(maxScale = 1.015f, pull = 3.dp),
         icon = { GlyphBadge(Glyph.Lock, colors.primary, size = 56.dp, iconSize = 28.dp) },
         title = { Text("修改解锁密码", textAlign = TextAlign.Center, style = MaterialTheme.typography.headlineSmall) },
         text = {
@@ -731,16 +804,16 @@ internal fun ChangePinDialog(onDismiss: () -> Unit, onConfirm: (CharArray, CharA
             }
         },
         confirmButton = {
-            Button(enabled = valid, onClick = {
+            PrismButton(enabled = valid, onClick = {
                 onConfirm(current.toCharArray(), next.toCharArray())
                 current = ""
                 next = ""
                 repeated = ""
             }) { Text("保存") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-        shape = RoundedCornerShape(30.dp),
-        containerColor = colors.surfaceContainerHigh,
+        dismissButton = { PrismTonalButton(onClick = onDismiss) { Text("取消") } },
+        shape = SquircleShape(PrismCorner.Alert),
+        containerColor = colors.floatingContainer,
     )
 }
 
@@ -797,10 +870,12 @@ internal fun RestorePinDialog(length: Int, onConfirm: suspend (CharArray) -> Boo
             }
         },
         confirmButton = {
-            TextButton(enabled = pin.length == length && !checking, onClick = ::confirm) { Text(if (checking) "正在核对" else "启用") }
+            PrismButton(enabled = pin.length == length && !checking, onClick = ::confirm) {
+                Text(if (checking) "正在核对" else "启用")
+            }
         },
-        dismissButton = { TextButton(onClick = onSkip, enabled = !checking) { Text("跳过") } },
-        shape = RoundedCornerShape(30.dp),
-        containerColor = colors.surfaceContainerHigh,
+        dismissButton = { PrismTonalButton(onClick = onSkip, enabled = !checking) { Text("跳过") } },
+        shape = SquircleShape(PrismCorner.Alert),
+        containerColor = colors.floatingContainer,
     )
 }

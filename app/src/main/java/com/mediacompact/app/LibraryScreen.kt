@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
@@ -451,11 +452,18 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                         miniPlayer = track != null,
                     )
                     // The mini player belongs to the gallery: pushed pages simply cover it.
+                    val railGallery = LocalWindowMetrics.current.useNavigationRail
                     AnimatedVisibility(
                         visible = miniVisible,
-                        modifier = Modifier.align(Alignment.BottomCenter)
+                        modifier = Modifier
+                            .align(if (railGallery) Alignment.BottomEnd else Alignment.BottomCenter)
                             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                            .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                            .padding(
+                                start = 12.dp,
+                                end = if (railGallery) 24.dp else 12.dp,
+                                bottom = if (railGallery) 16.dp else 10.dp,
+                            )
+                            .then(if (railGallery) Modifier.widthIn(max = 400.dp) else Modifier),
                         enter = fadeIn(tween(220)) + scaleIn(spring(dampingRatio = 0.8f, stiffness = 420f), initialScale = 0.92f),
                         exit = fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.92f),
                         label = "miniPlayer",
@@ -911,12 +919,13 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
     if (settings.findingSource) {
         AlertDialog(
             onDismissRequest = model::cancelSourceLookup,
+            modifier = Modifier.widthIn(max = 420.dp).elasticPress(maxScale = 1.015f, pull = 3.dp),
             icon = { LoadingIndicator(Modifier.size(52.dp)) },
             title = { Text("正在查找原件", textAlign = TextAlign.Center, style = MaterialTheme.typography.headlineSmall) },
             text = { Text("正在核对系统相册中内容一致的文件。", color = colors.onSurfaceVariant) },
-            confirmButton = { TextButton(onClick = model::cancelSourceLookup) { Text("取消") } },
-            shape = RoundedCornerShape(30.dp),
-            containerColor = colors.surfaceContainerHigh,
+            confirmButton = { PrismTonalButton(onClick = model::cancelSourceLookup) { Text("取消") } },
+            shape = SquircleShape(PrismCorner.Alert),
+            containerColor = colors.floatingContainer,
         )
     }
 
@@ -978,6 +987,7 @@ private fun BackupPasswordDialog(restore: Boolean, onDismiss: () -> Unit, onConf
     val transformation = if (reveal) VisualTransformation.None else PasswordVisualTransformation()
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.widthIn(max = 460.dp).elasticPress(maxScale = 1.015f, pull = 3.dp),
         icon = { GlyphBadge(if (restore) Glyph.Restore else Glyph.Shield, colors.primary, size = 56.dp, iconSize = 28.dp) },
         title = {
             Text(
@@ -1007,7 +1017,7 @@ private fun BackupPasswordDialog(restore: Boolean, onDismiss: () -> Unit, onConf
                         )
                     },
                     supportingText = if (restore) null else {{ Text("至少 8 个字符") }},
-                    shape = RoundedCornerShape(16.dp),
+                    shape = SquircleShape(16.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 if (!restore) {
@@ -1018,23 +1028,23 @@ private fun BackupPasswordDialog(restore: Boolean, onDismiss: () -> Unit, onConf
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         isError = mismatch,
                         supportingText = if (mismatch) {{ Text("两次输入的密码不一致") }} else null,
-                        shape = RoundedCornerShape(16.dp),
+                        shape = SquircleShape(16.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }
         },
         confirmButton = {
-            Button(enabled = valid, onClick = {
+            PrismButton(enabled = valid, onClick = {
                 val secret = password.toCharArray()
                 password = ""
                 repeated = ""
                 onConfirm(secret)
             }) { Text(if (restore) "确认恢复" else "选择保存位置") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-        shape = RoundedCornerShape(30.dp),
-        containerColor = colors.surfaceContainerHigh,
+        dismissButton = { PrismTonalButton(onClick = onDismiss) { Text("取消") } },
+        shape = SquircleShape(PrismCorner.Alert),
+        containerColor = colors.floatingContainer,
     )
 }
 

@@ -4,8 +4,10 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -20,8 +22,11 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -64,6 +69,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -105,6 +111,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -126,12 +133,84 @@ internal fun IconAction(
     iconSize: Dp = 22.dp,
     elastic: Boolean = true,
 ) {
-    IconButton(
-        onClick = onClick,
-        modifier = modifier.size(size).elasticPress(enabled = enabled && elastic, maxScale = 1.12f, pull = 2.5.dp),
-        enabled = enabled,
+    val scope = rememberCoroutineScope()
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val spin = remember { Animatable(0f) }
+    val pop = remember { Animatable(1f) }
+    val pressBgAlpha by animateFloatAsState(
+        if (pressed && enabled) 0.11f else 0f,
+        tween(110),
+        label = "iconPressBg",
+    )
+    val pressCorner by animateDpAsState(
+        if (pressed && enabled) size * 0.28f else size / 2f,
+        spring(dampingRatio = 0.72f, stiffness = 540f),
+        label = "iconPressCorner",
+    )
+
+    Box(
+        modifier
+            .size(size)
+            .elasticPress(enabled = enabled && elastic, maxScale = 1.13f, pull = 2.5.dp)
+            .clip(SquircleShape(pressCorner))
+            .background(tint.copy(alpha = pressBgAlpha))
+            .clickable(
+                enabled = enabled,
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClickLabel = description,
+            ) {
+                haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
+                scope.launch {
+                    when (glyph) {
+                        Glyph.Settings -> {
+                            spin.snapTo(0f)
+                            spin.animateTo(60f, spring(dampingRatio = 0.58f, stiffness = 460f))
+                        }
+                        Glyph.Rotate -> {
+                            spin.snapTo(0f)
+                            spin.animateTo(90f, spring(dampingRatio = 0.62f, stiffness = 480f))
+                        }
+                        Glyph.Refresh -> {
+                            spin.snapTo(0f)
+                            spin.animateTo(180f, spring(dampingRatio = 0.65f, stiffness = 420f))
+                        }
+                        Glyph.Heart, Glyph.HeartFilled -> {
+                            pop.snapTo(0.56f)
+                            pop.animateTo(1f, spring(dampingRatio = 0.34f, stiffness = 580f))
+                        }
+                        Glyph.Shuffle, Glyph.Invert -> {
+                            pop.snapTo(0.72f)
+                            launch {
+                                spin.snapTo(-16f)
+                                spin.animateTo(0f, spring(dampingRatio = 0.45f, stiffness = 560f))
+                            }
+                            pop.animateTo(1f, spring(dampingRatio = 0.44f, stiffness = 620f))
+                        }
+                        else -> {
+                            pop.snapTo(0.76f)
+                            pop.animateTo(1f, spring(dampingRatio = 0.45f, stiffness = 640f))
+                        }
+                    }
+                }
+                onClick()
+            },
+        contentAlignment = Alignment.Center,
     ) {
-        Mark(glyph, if (enabled) tint else tint.copy(alpha = 0.38f), iconSize, description)
+        Mark(
+            glyph = glyph,
+            color = if (enabled) tint else tint.copy(alpha = 0.38f),
+            size = iconSize,
+            description = description,
+            modifier = Modifier.graphicsLayer {
+                scaleX = pop.value
+                scaleY = pop.value
+                rotationZ = spin.value
+            },
+        )
     }
 }
 
@@ -650,46 +729,86 @@ internal fun SettingsRow(
     trailing: (@Composable RowScope.() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
-    val body: @Composable () -> Unit = {
-        Column {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 68.dp)
-                    .padding(horizontal = 16.dp, vertical = 11.dp)
-                    .alpha(if (enabled) 1f else 0.42f),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                GlyphBadge(glyph, tint)
-                Spacer(Modifier.width(16.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (subtitleContent != null) {
-                        Box(Modifier.padding(top = 2.dp)) { subtitleContent() }
-                    } else if (subtitle != null) {
-                        Text(
-                            subtitle, Modifier.padding(top = 2.dp), color = colors.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
+    val haptics = LocalHapticFeedback.current
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val interactive = onClick != null && enabled
+    val rowScale by animateFloatAsState(
+        if (pressed && interactive) 0.986f else 1f,
+        spring(dampingRatio = 0.72f, stiffness = 620f),
+        label = "settingsRowScale",
+    )
+    val badgePop by animateFloatAsState(
+        if (pressed && interactive) 1.12f else 1f,
+        spring(dampingRatio = 0.48f, stiffness = 600f),
+        label = "settingsBadgePop",
+    )
+    val rowBg by animateColorAsState(
+        if (pressed && interactive) colors.surfaceContainerHigh else colors.groupContainer,
+        tween(120),
+        label = "settingsRowBg",
+    )
+
+    Column(
+        modifier
+            .fillMaxWidth()
+            .background(rowBg)
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(
+                        enabled = enabled,
+                        interactionSource = interaction,
+                        indication = null,
+                        role = Role.Button,
+                    ) {
+                        haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
+                        onClick()
                     }
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 68.dp)
+                .graphicsLayer {
+                    scaleX = rowScale
+                    scaleY = rowScale
                 }
-                if (trailing != null) {
-                    Spacer(Modifier.width(12.dp))
-                    trailing()
+                .padding(horizontal = 16.dp, vertical = 11.dp)
+                .alpha(if (enabled) 1f else 0.42f),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            GlyphBadge(
+                glyph = glyph,
+                tint = tint,
+                modifier = Modifier.graphicsLayer {
+                    scaleX = badgePop
+                    scaleY = badgePop
+                },
+            )
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (subtitleContent != null) {
+                    Box(Modifier.padding(top = 2.dp)) { subtitleContent() }
+                } else if (subtitle != null) {
+                    Text(
+                        subtitle,
+                        Modifier.padding(top = 2.dp),
+                        color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
             }
-            if (showDivider) SettingsGroupDivider()
+            if (trailing != null) {
+                Spacer(Modifier.width(12.dp))
+                trailing()
+            }
         }
-    }
-    if (onClick != null) {
-        Surface(
-            onClick = onClick,
-            modifier = modifier,
-            enabled = enabled,
-            color = colors.groupContainer,
-        ) { body() }
-    } else {
-        Surface(modifier = modifier, color = colors.groupContainer) { body() }
+        if (showDivider) SettingsGroupDivider()
     }
 }
 
@@ -709,7 +828,7 @@ internal fun ConfirmDialog(
     val accent = if (destructive) colors.destructive else colors.primary
     AlertDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.elasticPress(maxScale = 1.016f, pull = 3.dp),
+        modifier = Modifier.widthIn(max = 460.dp).elasticPress(maxScale = 1.016f, pull = 3.dp),
         icon = { GlyphBadge(glyph, accent, size = 56.dp, iconSize = 28.dp) },
         title = { Text(title, textAlign = TextAlign.Center, style = MaterialTheme.typography.headlineSmall) },
         text = {
@@ -719,26 +838,17 @@ internal fun ConfirmDialog(
             }
         },
         confirmButton = {
-            Button(
+            PrismButton(
                 onClick = onConfirm,
                 enabled = confirmEnabled,
-                modifier = Modifier.height(44.dp),
-                shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = accent,
-                    contentColor = Color.White,
-                ),
+                destructive = destructive,
             ) { Text(confirm) }
         },
         dismissButton = {
-            FilledTonalButton(
+            PrismTonalButton(
                 onClick = onDismiss,
-                modifier = Modifier.height(44.dp),
-                shape = CircleShape,
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = colors.surfaceContainerHighest,
-                    contentColor = colors.onSurface,
-                ),
+                containerColor = colors.surfaceContainerHighest,
+                contentColor = colors.onSurface,
             ) { Text("取消") }
         },
         shape = SquircleShape(PrismCorner.Alert),
@@ -823,9 +933,9 @@ internal fun MessageSnackbar(data: SnackbarData) {
                 style = MaterialTheme.typography.bodyMedium,
             )
             data.visuals.actionLabel?.let { label ->
-                TextButton(
+                PrismTextButton(
                     onClick = data::performAction,
-                    colors = ButtonDefaults.textButtonColors(contentColor = colors.inversePrimary),
+                    contentColor = colors.inversePrimary,
                 ) { Text(label, style = MaterialTheme.typography.labelLarge) }
             }
         }

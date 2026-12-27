@@ -17,6 +17,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -72,13 +73,19 @@ class MainActivity : ComponentActivity() {
         ContextCompat.registerReceiver(this, pipToggle, IntentFilter(PipController.ACTION_TOGGLE), ContextCompat.RECEIVER_NOT_EXPORTED)
         setContent {
             val theme by model.theme.collectAsState()
-            // Re-apply the bar styles when the theme flips at runtime so the icons always contrast with the app.
+            // Re-apply the bar styles when the theme flips or screen configuration changes at runtime
+            // so the status/navigation bar icons always contrast with the app's chosen theme.
             val dark = theme.resolveDark(isSystemInDarkTheme())
-            DisposableEffect(dark) {
+            val config = LocalConfiguration.current
+            DisposableEffect(dark, config.screenWidthDp, config.screenHeightDp, config.uiMode) {
                 enableEdgeToEdge(
                     statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark },
                     navigationBarStyle = SystemBarStyle.auto(LightScrim, DarkScrim) { dark },
                 )
+                androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !dark
+                    isAppearanceLightNavigationBars = !dark
+                }
                 onDispose { }
             }
             CompositionLocalProvider(LocalPip provides pip) {

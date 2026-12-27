@@ -1,5 +1,6 @@
 package com.mediacompact.app
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -7,10 +8,13 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,23 +24,31 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.rememberScrollState
@@ -64,13 +76,16 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
@@ -81,6 +96,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -89,7 +105,9 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
@@ -1103,6 +1121,752 @@ internal fun BoxScope.FloatingListScrollbar(
                     .graphicsLayer { this.alpha = alpha }
                     .clip(CircleShape)
                     .background(colors.onSurface.copy(alpha = if (colors.isLight) 0.26f else 0.36f)),
+            )
+        }
+    }
+}
+
+/**
+ * Shared physics-driven button primitive inspired by FlClash / prism_ui & M3 Expressive:
+ * - Elastic spring swell + directional magnetic finger pull (`rubberBand`)
+ * - Live corner curvature morphing (`restRadius -> pressedRadius`) while pressed
+ * - Radial specular touch-point bloom following the finger inside the squircle clip
+ * - Guaranteed quick-tap peak completion (`<110ms` taps finish their swell before springing back)
+ */
+@Composable
+private fun PrismSurfaceButton(
+    onClick: () -> Unit,
+    containerColor: Color,
+    contentColor: Color,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    borderColor: Color? = null,
+    restRadius: Dp = 24.dp,
+    pressedRadius: Dp = 12.dp,
+    maxScale: Float = 1.045f,
+    pull: Dp = 2.5.dp,
+    shadowElevation: Dp = 0.dp,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
+    hapticType: HapticFeedbackType = HapticFeedbackType.ContextClick,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
+    val pullPx = with(density) { pull.toPx() }
+    val energy = remember { Animatable(0f) }
+    var dragOffset by remember { mutableStateOf(Offset.Zero) }
+    var touchPoint by remember { mutableStateOf(Offset.Unspecified) }
+
+    val bg by animateColorAsState(
+        if (enabled) containerColor else containerColor.copy(alpha = if (containerColor.alpha == 0f) 0f else 0.38f),
+        tween(180),
+        label = "prismBtnBg",
+    )
+    val fg by animateColorAsState(
+        if (enabled) contentColor else contentColor.copy(alpha = 0.38f),
+        tween(180),
+        label = "prismBtnFg",
+    )
+    val currentRadius = lerpFloat(restRadius.value, pressedRadius.value, energy.value.coerceIn(0f, 1.15f)).dp
+    val shape = SquircleShape(currentRadius)
+
+    Box(
+        modifier
+            .then(
+                if (!enabled) {
+                    Modifier
+                } else {
+                    Modifier.pointerInput(pullPx) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            val startTime = down.uptimeMillis
+                            touchPoint = down.position
+                            dragOffset = Offset.Zero
+                            scope.launch {
+                                energy.animateTo(1f, spring(dampingRatio = 0.60f, stiffness = 480f))
+                            }
+                            var lastTime = startTime
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || !change.pressed) {
+                                    lastTime = change?.uptimeMillis ?: lastTime
+                                    break
+                                }
+                                lastTime = change.uptimeMillis
+                                touchPoint = change.position
+                                val delta = change.position - down.position
+                                dragOffset = Offset(
+                                    rubberBand(delta.x, pullPx),
+                                    rubberBand(delta.y, pullPx),
+                                )
+                            }
+                            val held = lastTime - startTime
+                            scope.launch {
+                                if (held < 110L && energy.value < 0.72f) {
+                                    energy.animateTo(0.82f, tween(65, easing = Motion.EmphasizedDecelerate))
+                                }
+                                dragOffset = Offset.Zero
+                                energy.animateTo(0f, Motion.elastic())
+                            }
+                        }
+                    }
+                },
+            )
+            .graphicsLayer {
+                val e = energy.value
+                val s = 1f + (maxScale - 1f) * e
+                scaleX = s
+                scaleY = s
+                translationX = dragOffset.x * e.coerceIn(0f, 1f)
+                translationY = dragOffset.y * e.coerceIn(0f, 1f)
+            }
+            .then(
+                if (shadowElevation > 0.dp && enabled) {
+                    Modifier.shadow(
+                        shadowElevation + (3.dp * energy.value.coerceIn(0f, 1f)),
+                        shape,
+                        ambientColor = containerColor.copy(alpha = 0.35f),
+                        spotColor = containerColor.copy(alpha = 0.45f),
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .clip(shape)
+            .background(bg)
+            .then(
+                if (borderColor != null) {
+                    Modifier.border(
+                        width = 1.dp,
+                        color = if (enabled) borderColor else borderColor.copy(alpha = 0.35f),
+                        shape = shape,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .drawWithContent {
+                drawContent()
+                val e = energy.value.coerceIn(0f, 1f)
+                if (e > 0.02f) {
+                    val center = if (touchPoint != Offset.Unspecified) touchPoint else Offset(size.width / 2f, size.height / 2f)
+                    val radius = max(size.width, size.height) * 0.9f
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(fg.copy(alpha = 0.16f * e), Color.Transparent),
+                            center = center,
+                            radius = radius.coerceAtLeast(1f),
+                        ),
+                        radius = radius,
+                        center = center,
+                    )
+                }
+            }
+            .clickable(
+                enabled = enabled,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                role = Role.Button,
+                onClick = {
+                    haptics.performHapticFeedback(hapticType)
+                    onClick()
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        androidx.compose.material3.ProvideTextStyle(
+            MaterialTheme.typography.labelLarge.copy(color = fg),
+        ) {
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.material3.LocalContentColor provides fg,
+            ) {
+                Row(
+                    Modifier.padding(contentPadding),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                    content = content,
+                )
+            }
+        }
+    }
+}
+
+/** Primary filled button with corner morphing, elastic swell, and radial specular sheen. */
+@Composable
+internal fun PrismButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    destructive: Boolean = false,
+    containerColor: Color = if (destructive) MaterialTheme.colorScheme.destructive else MaterialTheme.colorScheme.primary,
+    contentColor: Color = if (destructive) Color.White else MaterialTheme.colorScheme.onPrimary,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 20.dp, vertical = 11.dp),
+    content: @Composable RowScope.() -> Unit,
+) {
+    PrismSurfaceButton(
+        onClick = onClick,
+        containerColor = containerColor,
+        contentColor = contentColor,
+        modifier = modifier.heightIn(min = 44.dp),
+        enabled = enabled,
+        restRadius = 24.dp,
+        pressedRadius = 13.dp,
+        maxScale = 1.045f,
+        shadowElevation = 2.dp,
+        contentPadding = contentPadding,
+        hapticType = if (destructive) HapticFeedbackType.Confirm else HapticFeedbackType.ContextClick,
+        content = content,
+    )
+}
+
+/** Secondary tonal button with corner morphing and elastic press physics. */
+@Composable
+internal fun PrismTonalButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    destructive: Boolean = false,
+    containerColor: Color = if (destructive) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
+    contentColor: Color = if (destructive) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+    content: @Composable RowScope.() -> Unit,
+) {
+    PrismSurfaceButton(
+        onClick = onClick,
+        containerColor = containerColor,
+        contentColor = contentColor,
+        modifier = modifier.heightIn(min = 42.dp),
+        enabled = enabled,
+        restRadius = 22.dp,
+        pressedRadius = 12.dp,
+        maxScale = 1.045f,
+        contentPadding = contentPadding,
+        content = content,
+    )
+}
+
+/** Outlined button with crisp hairline border and squircle corner morphing on press. */
+@Composable
+internal fun PrismOutlinedButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    contentColor: Color = MaterialTheme.colorScheme.primary,
+    borderColor: Color = MaterialTheme.colorScheme.outlineVariant,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+    content: @Composable RowScope.() -> Unit,
+) {
+    PrismSurfaceButton(
+        onClick = onClick,
+        containerColor = Color.Transparent,
+        contentColor = contentColor,
+        borderColor = borderColor,
+        modifier = modifier.heightIn(min = 42.dp),
+        enabled = enabled,
+        restRadius = 22.dp,
+        pressedRadius = 12.dp,
+        maxScale = 1.04f,
+        contentPadding = contentPadding,
+        content = content,
+    )
+}
+
+/** Low-emphasis text button that blooms a soft tonal squircle pill when pressed. */
+@Composable
+internal fun PrismTextButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    destructive: Boolean = false,
+    contentColor: Color = if (destructive) MaterialTheme.colorScheme.destructive else MaterialTheme.colorScheme.primary,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+    content: @Composable RowScope.() -> Unit,
+) {
+    PrismSurfaceButton(
+        onClick = onClick,
+        containerColor = contentColor.copy(alpha = 0f),
+        contentColor = contentColor,
+        modifier = modifier.heightIn(min = 38.dp),
+        enabled = enabled,
+        restRadius = 18.dp,
+        pressedRadius = 10.dp,
+        maxScale = 1.055f,
+        contentPadding = contentPadding,
+        content = content,
+    )
+}
+
+/** Tactile circular/squircle tonal icon button whose icon pops and corners square off on press. */
+@Composable
+internal fun PrismTonalIconButton(
+    glyph: Glyph,
+    description: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    active: Boolean = false,
+    accentTint: Color? = null,
+    size: Dp = 42.dp,
+    iconSize: Dp = 19.dp,
+) {
+    val colors = MaterialTheme.colorScheme
+    val pop = remember { Animatable(1f) }
+    val scope = rememberCoroutineScope()
+    val tint = accentTint ?: if (active) colors.primary else colors.onSecondaryContainer
+    val container = if (active && accentTint != null) accentTint.copy(alpha = 0.16f) else colors.secondaryContainer
+    PrismSurfaceButton(
+        onClick = {
+            scope.launch {
+                pop.snapTo(0.68f)
+                pop.animateTo(1f, spring(dampingRatio = 0.38f, stiffness = 620f))
+            }
+            onClick()
+        },
+        containerColor = container,
+        contentColor = tint,
+        modifier = modifier.size(size),
+        enabled = enabled,
+        restRadius = size / 2f,
+        pressedRadius = size * 0.28f,
+        maxScale = 1.09f,
+        pull = 2.dp,
+        contentPadding = PaddingValues(0.dp),
+    ) {
+        Mark(
+            glyph = glyph,
+            color = if (enabled) tint else tint.copy(alpha = 0.38f),
+            size = iconSize,
+            description = description,
+            modifier = Modifier.graphicsLayer {
+                scaleX = pop.value
+                scaleY = pop.value
+            },
+        )
+    }
+}
+
+/**
+ * Liquid-morphing Floating Action Button replacing stock `ExtendedFloatingActionButton`:
+ * expands and collapses smoothly on a spring, rotates `+` icons on tap/press, and casts a tinted glow.
+ */
+@Composable
+internal fun PrismFab(
+    glyph: Glyph,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    expanded: Boolean = true,
+    containerColor: Color = MaterialTheme.colorScheme.primary,
+    contentColor: Color = MaterialTheme.colorScheme.onPrimary,
+) {
+    val scope = rememberCoroutineScope()
+    val iconSpin = remember { Animatable(0f) }
+    val corner by animateDpAsState(
+        if (expanded) 22.dp else 18.dp,
+        spring(dampingRatio = 0.75f, stiffness = 400f),
+        label = "fabCorner",
+    )
+    PrismSurfaceButton(
+        onClick = {
+            scope.launch {
+                if (glyph == Glyph.Add) {
+                    iconSpin.snapTo(0f)
+                    iconSpin.animateTo(90f, spring(dampingRatio = 0.55f, stiffness = 500f))
+                } else {
+                    iconSpin.snapTo(-14f)
+                    iconSpin.animateTo(0f, spring(dampingRatio = 0.45f, stiffness = 520f))
+                }
+            }
+            onClick()
+        },
+        containerColor = containerColor,
+        contentColor = contentColor,
+        modifier = modifier.height(56.dp),
+        restRadius = corner,
+        pressedRadius = 14.dp,
+        maxScale = 1.055f,
+        pull = 3.5.dp,
+        shadowElevation = 8.dp,
+        contentPadding = PaddingValues(horizontal = if (expanded) 20.dp else 16.dp),
+    ) {
+        Mark(
+            glyph = glyph,
+            color = contentColor,
+            size = 24.dp,
+            description = label,
+            modifier = Modifier.graphicsLayer { rotationZ = iconSpin.value },
+        )
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandHorizontally(spring(dampingRatio = 0.76f, stiffness = 420f), expandFrom = Alignment.Start) +
+                fadeIn(tween(150)),
+            exit = shrinkHorizontally(tween(180, easing = Motion.EmphasizedAccelerate), shrinkTowards = Alignment.Start) +
+                fadeOut(tween(110)),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.width(10.dp))
+                Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            }
+        }
+    }
+}
+
+/**
+ * Animated filter/menu chip replacing stock Material `FilterChip`:
+ * features corner morphing on press, leading icon pop when toggled active, and smooth chevron rotation.
+ */
+@Composable
+internal fun PrismChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    leadingGlyph: Glyph? = null,
+    leadingSize: Dp = 15.dp,
+    chevronExpanded: Boolean? = null,
+    stateDescriptionText: String? = null,
+) {
+    val colors = MaterialTheme.colorScheme
+    val iconPop = remember { Animatable(1f) }
+    val prevSelected = remember { booleanArrayOf(selected) }
+    LaunchedEffect(selected) {
+        if (selected && !prevSelected[0]) {
+            iconPop.snapTo(0.6f)
+            iconPop.animateTo(1f, spring(dampingRatio = 0.42f, stiffness = 650f))
+        }
+        prevSelected[0] = selected
+    }
+    val chevronRotation by animateFloatAsState(
+        if (chevronExpanded == true) 180f else 0f,
+        spring(dampingRatio = 0.68f, stiffness = 520f),
+        label = "chipChevron",
+    )
+    val container = if (selected) colors.secondaryContainer else colors.surfaceContainerLow.copy(alpha = 0.75f)
+    val fg = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant
+    val border = if (selected) null else colors.outlineVariant
+
+    PrismSurfaceButton(
+        onClick = onClick,
+        containerColor = container,
+        contentColor = fg,
+        borderColor = border,
+        modifier = modifier
+            .height(34.dp)
+            .semantics {
+                this.selected = selected
+                if (stateDescriptionText != null) stateDescription = stateDescriptionText
+            },
+        enabled = enabled,
+        restRadius = 17.dp,
+        pressedRadius = 9.dp,
+        maxScale = 1.055f,
+        pull = 2.dp,
+        contentPadding = PaddingValues(
+            start = if (leadingGlyph != null) 11.dp else 13.dp,
+            end = if (chevronExpanded != null) 10.dp else 13.dp,
+        ),
+    ) {
+        if (leadingGlyph != null) {
+            Mark(
+                glyph = leadingGlyph,
+                color = if (enabled) fg else fg.copy(alpha = 0.38f),
+                size = leadingSize,
+                modifier = Modifier.graphicsLayer {
+                    scaleX = iconPop.value
+                    scaleY = iconPop.value
+                },
+            )
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(
+            label,
+            style = MaterialTheme.typography.labelLarge.copy(
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (chevronExpanded != null) {
+            Spacer(Modifier.width(4.dp))
+            Mark(
+                glyph = Glyph.ChevronDown,
+                color = if (enabled) fg else fg.copy(alpha = 0.38f),
+                size = 15.dp,
+                modifier = Modifier.graphicsLayer { rotationZ = chevronRotation },
+            )
+        }
+    }
+}
+
+/** Animated radio indicator with spring ring-to-dot fill, replacing static Material RadioButton. */
+@Composable
+internal fun PrismRadioDot(
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    accent: Color = MaterialTheme.colorScheme.primary,
+) {
+    val colors = MaterialTheme.colorScheme
+    val dotScale by animateFloatAsState(
+        if (selected) 1f else 0f,
+        spring(dampingRatio = 0.48f, stiffness = 680f),
+        label = "radioDot",
+    )
+    val ringColor by animateColorAsState(
+        if (selected) accent else colors.outline,
+        tween(180),
+        label = "radioRing",
+    )
+    Box(
+        modifier
+            .size(22.dp)
+            .border(2.dp, ringColor, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (dotScale > 0.02f) {
+            Box(
+                Modifier
+                    .size(11.dp)
+                    .graphicsLayer {
+                        scaleX = dotScale
+                        scaleY = dotScale
+                    }
+                    .clip(CircleShape)
+                    .background(accent),
+            )
+        }
+    }
+}
+
+/**
+ * Adaptive tablet / large-screen Navigation Rail & Expanded Sidebar (`width >= 720.dp`).
+ * Features a gliding vertical selection pill on a spring, inline media counts, quick action FAB, and
+ * utility buttons so wide displays get a dedicated desktop-grade workspace without top-bar clutter.
+ */
+@Composable
+internal fun PrismNavigationRail(
+    title: String,
+    subtitle: String,
+    expandedSidebar: Boolean,
+    selectedFilter: MediaFilter,
+    onSelectFilter: (MediaFilter) -> Unit,
+    fabGlyph: Glyph,
+    fabLabel: String,
+    fabVisible: Boolean,
+    onFabClick: () -> Unit,
+    onRandom: (() -> Unit)? = null,
+    onLock: ((Offset) -> Unit)? = null,
+    onSettings: (() -> Unit)? = null,
+    extraBottomAction: (@Composable () -> Unit)? = null,
+    titleModifier: Modifier = Modifier,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val haptics = LocalHapticFeedback.current
+    val railWidth = if (expandedSidebar) 232.dp else 92.dp
+    var lockCenter by remember { mutableStateOf(Offset.Unspecified) }
+
+    val rowHeight = if (expandedSidebar) 48.dp else 58.dp
+    val rowGap = 6.dp
+    val indicatorTop by animateDpAsState(
+        targetValue = (rowHeight + rowGap) * selectedFilter.ordinal,
+        animationSpec = spring(dampingRatio = 0.74f, stiffness = 420f),
+        label = "railIndicatorY",
+    )
+
+    Surface(
+        modifier = modifier
+            .fillMaxHeight()
+            .width(railWidth),
+        color = colors.surfaceContainerLow,
+    ) {
+        Row(Modifier.fillMaxSize()) {
+            Column(
+                Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
+                    .padding(horizontal = if (expandedSidebar) 14.dp else 10.dp, vertical = 14.dp),
+                horizontalAlignment = if (expandedSidebar) Alignment.Start else Alignment.CenterHorizontally,
+            ) {
+                if (expandedSidebar) {
+                    Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                        Text(title, modifier = titleModifier, style = MaterialTheme.typography.headlineSmall, maxLines = 1)
+                        Text(
+                            subtitle,
+                            Modifier.padding(top = 2.dp),
+                            color = colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.height(14.dp))
+                }
+
+                if (fabVisible) {
+                    PrismFab(
+                        glyph = fabGlyph,
+                        label = fabLabel,
+                        expanded = expandedSidebar,
+                        onClick = onFabClick,
+                        modifier = if (expandedSidebar) Modifier.fillMaxWidth() else Modifier,
+                    )
+                    Spacer(Modifier.height(18.dp))
+                }
+
+                // Gliding vertical filter rail
+                Box(Modifier.fillMaxWidth()) {
+                    Box(
+                        Modifier
+                            .offset(y = indicatorTop)
+                            .fillMaxWidth()
+                            .height(rowHeight)
+                            .clip(SquircleShape(if (expandedSidebar) 16.dp else 18.dp))
+                            .background(colors.primaryContainer),
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(rowGap)) {
+                        MediaFilter.entries.forEach { filter ->
+                            val active = filter == selectedFilter
+                            val glyph = when (filter) {
+                                MediaFilter.All -> Glyph.Sections
+                                MediaFilter.Images -> Glyph.Image
+                                MediaFilter.Videos -> Glyph.Video
+                                MediaFilter.Audio -> Glyph.Music
+                                MediaFilter.Favorites -> if (active) Glyph.HeartFilled else Glyph.Heart
+                            }
+                            val fg by animateColorAsState(
+                                if (active) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                                tween(180),
+                                label = "railItemFg",
+                            )
+                            val iconTint = if (filter == MediaFilter.Favorites && active) FavoriteRed else fg
+                            if (expandedSidebar) {
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .height(rowHeight)
+                                        .elasticPress(maxScale = 1.035f, pull = 2.dp)
+                                        .clip(SquircleShape(16.dp))
+                                        .clickable(role = Role.Tab) {
+                                            if (!active) {
+                                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                                onSelectFilter(filter)
+                                            }
+                                        }
+                                        .semantics {
+                                            selected = active
+                                            contentDescription = filter.label
+                                        }
+                                        .padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Mark(glyph, iconTint, 21.dp)
+                                    Spacer(Modifier.width(14.dp))
+                                    Text(
+                                        filter.label,
+                                        color = fg,
+                                        style = MaterialTheme.typography.titleSmall.copy(
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                        ),
+                                        maxLines = 1,
+                                    )
+                                }
+                            } else {
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .height(rowHeight)
+                                        .elasticPress(maxScale = 1.06f, pull = 2.dp)
+                                        .clip(SquircleShape(18.dp))
+                                        .clickable(role = Role.Tab) {
+                                            if (!active) {
+                                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                                onSelectFilter(filter)
+                                            }
+                                        }
+                                        .semantics {
+                                            selected = active
+                                            contentDescription = filter.label
+                                        },
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center,
+                                ) {
+                                    Mark(glyph, iconTint, 21.dp)
+                                    Spacer(Modifier.height(3.dp))
+                                    Text(
+                                        filter.label,
+                                        color = fg,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                        ),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.weight(1f))
+
+                if (extraBottomAction != null) {
+                    extraBottomAction()
+                    Spacer(Modifier.height(6.dp))
+                }
+
+                if (expandedSidebar) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (onRandom != null) {
+                            IconAction(Glyph.Shuffle, "随机漫游", onRandom)
+                        }
+                        if (onLock != null) {
+                            IconAction(
+                                Glyph.Lock,
+                                "锁定",
+                                { onLock(lockCenter) },
+                                modifier = Modifier.onGloballyPositioned { lockCenter = it.boundsInRoot().center },
+                            )
+                        }
+                        if (onSettings != null) {
+                            IconAction(Glyph.Settings, "设置", onSettings)
+                        }
+                    }
+                } else {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (onRandom != null) {
+                            IconAction(Glyph.Shuffle, "随机漫游", onRandom, size = 44.dp, iconSize = 21.dp)
+                        }
+                        if (onLock != null) {
+                            IconAction(
+                                Glyph.Lock,
+                                "锁定",
+                                { onLock(lockCenter) },
+                                size = 44.dp,
+                                iconSize = 21.dp,
+                                modifier = Modifier.onGloballyPositioned { lockCenter = it.boundsInRoot().center },
+                            )
+                        }
+                        if (onSettings != null) {
+                            IconAction(Glyph.Settings, "设置", onSettings, size = 44.dp, iconSize = 21.dp)
+                        }
+                    }
+                }
+            }
+            Box(
+                Modifier
+                    .fillMaxHeight()
+                    .width(0.8.dp)
+                    .background(colors.hairlineDivider),
             )
         }
     }

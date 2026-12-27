@@ -294,6 +294,8 @@ internal fun Gallery(
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
+    val metrics = LocalWindowMetrics.current
+    val useRail = metrics.useNavigationRail
     val scope = rememberCoroutineScope()
     val behavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(header)
     val selecting = selection.isNotEmpty()
@@ -368,69 +370,97 @@ internal fun Gallery(
         }
     }
 
-    Column(
+    val automatic = metrics.defaultGridColumns
+    val resolvedColumns = (if (columns == 0) automatic else columns).coerceIn(MinColumns, metrics.maxGridColumns)
+    val maxColumns = metrics.maxGridColumns
+
+    Row(
         Modifier.fillMaxSize()
-            .then(if (state.opened != null) Modifier.clearAndSetSemantics { } else Modifier)
-            .windowInsetsPadding(
-                WindowInsets.navigationBarsIgnoringVisibility.union(WindowInsets.displayCutout).only(WindowInsetsSides.Horizontal),
-            )
-            .nestedScroll(behavior.nestedScrollConnection),
+            .then(if (state.opened != null) Modifier.clearAndSetSemantics { } else Modifier),
     ) {
-        GalleryHeader(
-            state = state,
-            model = model,
-            header = header,
-            elevated = scrolled,
-            selection = selection,
-            selectedEntries = selectedEntries,
-            searching = searching,
-            onSearchingChange = onSearchingChange,
-            onClearSelection = { onSelectionChange(emptySet()) },
-            onInvertSelection = {
-                val all = state.items.mapTo(LinkedHashSet()) { it.id }
-                haptics.performHapticFeedback(HapticFeedbackType.Confirm)
-                onSelectionChange(all - selection)
-            },
-            onSelectAll = {
-                val all = state.items.mapTo(LinkedHashSet()) { it.id }
-                haptics.performHapticFeedback(HapticFeedbackType.Confirm)
-                onSelectionChange(if (selection.containsAll(all)) emptySet() else all)
-            },
-            onShare = { onShare(selectedEntries) },
-            onBatchExport = { onBatchExport(selectedEntries) },
-            onBatchRename = { onBatchRename(selectedEntries) },
-            onPlaySelection = {
-                onPlaySelection(selectedEntries)
-                onSelectionChange(emptySet())
-            },
-            onMove = { onMoveSources(selectedEntries.map { it.id }) },
-            onDelete = { onDelete(selectedEntries) },
-            onRandom = onRandom,
-            onSettings = onSettings,
-            onLock = onLock,
-            onRenameTag = { naming = TagNaming.Rename(it) },
-            onDeleteTag = { deletingTag = it },
-        )
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val automatic = when {
-                maxWidth < 600.dp -> 3
-                maxWidth < 840.dp -> 5
-                else -> 6
-            }
-            val count = if (columns == 0) automatic else columns
-            val maxColumns = automatic + 3
-            val spacing = when {
-                count <= 2 -> 6.dp
-                count == 3 -> 4.dp
-                else -> 3.dp
-            }
-            val corner = when (count) {
-                2 -> 20.dp
-                3 -> 14.dp
-                4 -> 11.dp
-                5 -> 9.dp
-                else -> 7.dp
-            }
+        if (useRail) {
+            PrismNavigationRail(
+                title = "媒体库",
+                subtitle = "${state.count} 项 · ${Formatter.formatShortFileSize(context, state.bytes)}",
+                expandedSidebar = metrics.useExpandedSidebar,
+                selectedFilter = state.filter,
+                onSelectFilter = model::filter,
+                fabGlyph = Glyph.Add,
+                fabLabel = "添加媒体",
+                fabVisible = !selecting && !keyboard && state.busy == null && !(state.loadFailed && state.items.isEmpty()),
+                onFabClick = onAdd,
+                onRandom = if (state.items.isNotEmpty()) onRandom else null,
+                onLock = onLock,
+                onSettings = onSettings,
+            )
+        }
+        Column(
+            Modifier.weight(1f).fillMaxHeight()
+                .windowInsetsPadding(
+                    WindowInsets.navigationBarsIgnoringVisibility.union(WindowInsets.displayCutout).only(
+                        if (useRail) WindowInsetsSides.End else WindowInsetsSides.Horizontal,
+                    ),
+                )
+                .nestedScroll(behavior.nestedScrollConnection),
+        ) {
+            GalleryHeader(
+                state = state,
+                model = model,
+                header = header,
+                elevated = scrolled,
+                useRail = useRail,
+                expandedSidebar = metrics.useExpandedSidebar,
+                columns = resolvedColumns,
+                maxColumns = maxColumns,
+                onColumnsChange = onColumnsChange,
+                selection = selection,
+                selectedEntries = selectedEntries,
+                searching = searching,
+                onSearchingChange = onSearchingChange,
+                onClearSelection = { onSelectionChange(emptySet()) },
+                onInvertSelection = {
+                    val all = state.items.mapTo(LinkedHashSet()) { it.id }
+                    haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+                    onSelectionChange(all - selection)
+                },
+                onSelectAll = {
+                    val all = state.items.mapTo(LinkedHashSet()) { it.id }
+                    haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+                    onSelectionChange(if (selection.containsAll(all)) emptySet() else all)
+                },
+                onShare = { onShare(selectedEntries) },
+                onBatchExport = { onBatchExport(selectedEntries) },
+                onBatchRename = { onBatchRename(selectedEntries) },
+                onPlaySelection = {
+                    onPlaySelection(selectedEntries)
+                    onSelectionChange(emptySet())
+                },
+                onMove = { onMoveSources(selectedEntries.map { it.id }) },
+                onDelete = { onDelete(selectedEntries) },
+                onRandom = onRandom,
+                onSettings = onSettings,
+                onLock = onLock,
+                onRenameTag = { naming = TagNaming.Rename(it) },
+                onDeleteTag = { deletingTag = it },
+            )
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val count = resolvedColumns
+                val spacing = when {
+                    useRail && count <= 5 -> 10.dp
+                    useRail && count <= 7 -> 7.dp
+                    count <= 2 -> 6.dp
+                    count == 3 -> 4.dp
+                    else -> 3.dp
+                }
+                val corner = when {
+                    useRail && count <= 4 -> 20.dp
+                    useRail && count <= 6 -> 16.dp
+                    count == 2 -> 20.dp
+                    count == 3 -> 14.dp
+                    count == 4 -> 11.dp
+                    count == 5 -> 9.dp
+                    else -> 8.dp
+                }
             val navigationBottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
             val filtered = state.query.isNotBlank() || state.filter != MediaFilter.All || state.selectedTag != null ||
                 state.inProgressOnly || state.withLinkOnly || state.untaggedOnly
@@ -476,7 +506,7 @@ internal fun Gallery(
                         glyph = Glyph.Image,
                         title = "媒体库暂时无法打开",
                         detail = "重新读取一次通常可以解决。",
-                    ) { FilledTonalButton(onClick = { model.refresh() }) { Text("重试") } }
+                    ) { PrismTonalButton(onClick = { model.refresh() }) { Text("重试") } }
                     GalleryPhase.Loading -> SkeletonGrid(count, corner, spacing)
                     GalleryPhase.NoMatch -> {
                         val noFavorites = state.filter.favorites && state.query.isBlank() && state.selectedTag == null &&
@@ -486,7 +516,7 @@ internal fun Gallery(
                             title = if (noFavorites) "还没有收藏" else "没有匹配的媒体",
                             detail = if (noFavorites) "预览时点按爱心，或多选后点「收藏」，喜欢的内容会集中在这里。" else "试试其他关键词或筛选条件。",
                         ) {
-                            FilledTonalButton(onClick = {
+                            PrismTonalButton(onClick = {
                                 if (searching) onSearchingChange(false)
                                 model.clearAllFilters()
                             }) { Text(if (noFavorites) "查看全部" else "清除筛选") }
@@ -573,8 +603,10 @@ internal fun Gallery(
                                         transformOrigin = TransformOrigin(0.5f, 0f)
                                     },
                                 contentPadding = PaddingValues(
-                                    start = 10.dp, end = 10.dp, top = 2.dp,
-                                    bottom = navigationBottom + (if (selecting) 150.dp else 104.dp) + dock,
+                                    start = metrics.pagePadding,
+                                    end = metrics.pagePadding,
+                                    top = 4.dp,
+                                    bottom = navigationBottom + (if (selecting) 150.dp else 104.dp) + if (useRail) 0.dp else dock,
                                 ),
                                 horizontalArrangement = Arrangement.spacedBy(spacing),
                                 verticalArrangement = Arrangement.spacedBy(spacing),
@@ -658,23 +690,17 @@ internal fun Gallery(
 
             val expanded by remember { derivedStateOf { grid.firstVisibleItemIndex == 0 && grid.firstVisibleItemScrollOffset < 48 } }
             androidx.compose.animation.AnimatedVisibility(
-                visible = !selecting && !keyboard && state.busy == null && !(state.loadFailed && state.items.isEmpty()),
+                visible = !useRail && !selecting && !keyboard && state.busy == null && !(state.loadFailed && state.items.isEmpty()),
                 modifier = Modifier.align(Alignment.BottomEnd)
                     .padding(end = 16.dp, bottom = navigationBottom + 16.dp + dock),
                 enter = scaleIn(spring(dampingRatio = 0.6f, stiffness = 500f), initialScale = 0.4f) + fadeIn(),
                 exit = scaleOut(tween(160), targetScale = 0.4f) + fadeOut(tween(120)),
             ) {
-                ExtendedFloatingActionButton(
-                    text = { Text("添加媒体", style = MaterialTheme.typography.labelLarge) },
-                    // The extended FAB hides its text from accessibility, so the icon carries the label.
-                    icon = { Mark(Glyph.Add, colors.onPrimary, 24.dp, "添加媒体") },
-                    onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
-                        onAdd()
-                    },
+                PrismFab(
+                    glyph = Glyph.Add,
+                    label = "添加媒体",
+                    onClick = onAdd,
                     expanded = expanded,
-                    containerColor = colors.primary,
-                    contentColor = colors.onPrimary,
                 )
             }
 
@@ -706,6 +732,7 @@ internal fun Gallery(
                     onTag = { tag -> model.toggleTag(selectedEntries, tag) },
                     onNewTag = { naming = TagNaming.Create },
                 )
+            }
             }
         }
     }
@@ -871,6 +898,11 @@ private fun GalleryHeader(
     model: LibraryViewModel,
     header: TopAppBarState,
     elevated: Boolean,
+    useRail: Boolean,
+    expandedSidebar: Boolean,
+    columns: Int,
+    maxColumns: Int,
+    onColumnsChange: (Int) -> Unit,
     selection: Set<String>,
     selectedEntries: List<MediaEntry>,
     searching: Boolean,
@@ -891,11 +923,16 @@ private fun GalleryHeader(
     onDeleteTag: (MediaTag) -> Unit,
 ) {
     val context = LocalContext.current
+    val metrics = LocalWindowMetrics.current
     val selecting = selection.isNotEmpty()
-    val title = if (selecting) "已选 ${selection.size} 项" else "媒体库"
+    val title = when {
+        selecting -> "已选 ${selection.size} 项"
+        expandedSidebar -> if (state.filter == MediaFilter.All) "全部媒体" else state.filter.label
+        else -> "媒体库"
+    }
     val selectedBytes = remember(selectedEntries) { selectedEntries.sumOf { it.bytes } }
-    // Selection keeps the header's height: only the title and the pinned actions change, so the grid never jumps
-    // under a finger that is still dragging out a selection.
+    // On wide tablet panes the search pill docks on the right, so the hero title can stay visible beside it!
+    val hideTitleForSearch = searching && !selecting && !useRail
     CollapsingHeader(
         state = header,
         title = title,
@@ -904,8 +941,8 @@ private fun GalleryHeader(
         } else {
             "${state.count} 项 · ${Formatter.formatShortFileSize(context, state.bytes)}"
         },
-        titleVisible = !searching || selecting,
-        elevated = elevated || selecting || searching,
+        titleVisible = !hideTitleForSearch,
+        elevated = elevated || selecting || (searching && !useRail),
         hasNavigation = selecting,
         titleContent = {
             AnimatedContent(
@@ -947,6 +984,7 @@ private fun GalleryHeader(
                         query = state.query,
                         results = state.count,
                         hasItems = state.items.isNotEmpty(),
+                        useRail = useRail,
                         onSearchingChange = onSearchingChange,
                         onQuery = model::query,
                         onRandom = onRandom,
@@ -957,15 +995,27 @@ private fun GalleryHeader(
             }
         },
         below = {
-            Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp)) {
-                SegmentedTabs(
-                    labels = MediaFilter.entries.map { it.label },
-                    selected = state.filter.ordinal,
-                    onSelect = { model.filter(MediaFilter.entries[it]) },
-                )
-                Spacer(Modifier.height(6.dp))
+            val hPad = metrics.pagePadding.coerceAtLeast(16.dp)
+            Column(Modifier.fillMaxWidth().padding(start = hPad, end = hPad, top = 2.dp, bottom = 10.dp)) {
+                if (!useRail) {
+                    SegmentedTabs(
+                        labels = MediaFilter.entries.map { it.label },
+                        selected = state.filter.ordinal,
+                        onSelect = { model.filter(MediaFilter.entries[it]) },
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) { LabelFilters(state, model, onRenameTag, onDeleteTag) }
+                    if (useRail) {
+                        Spacer(Modifier.width(10.dp))
+                        ColumnDensityPill(
+                            columns = columns,
+                            minColumns = MinColumns,
+                            maxColumns = maxColumns,
+                            onColumnsChange = onColumnsChange,
+                        )
+                    }
                     Spacer(Modifier.width(8.dp))
                     SortChip(
                         sort = state.sort,
@@ -979,6 +1029,71 @@ private fun GalleryHeader(
     )
 }
 
+@Composable
+private fun ColumnDensityPill(
+    columns: Int,
+    minColumns: Int,
+    maxColumns: Int,
+    onColumnsChange: (Int) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val haptics = LocalHapticFeedback.current
+    Row(
+        Modifier
+            .height(34.dp)
+            .clip(SquircleShape(17.dp))
+            .background(colors.surfaceContainerLow.copy(alpha = 0.85f))
+            .border(1.dp, colors.outlineVariant, SquircleShape(17.dp))
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconAction(
+            Glyph.Minus,
+            "减少每行列数",
+            {
+                if (columns > minColumns) {
+                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    onColumnsChange(columns - 1)
+                }
+            },
+            enabled = columns > minColumns,
+            tint = colors.onSurfaceVariant,
+            size = 28.dp,
+            iconSize = 15.dp,
+        )
+        AnimatedContent(
+            targetState = "$columns 列",
+            transitionSpec = {
+                (slideInVertically { it / 2 } + fadeIn(tween(140))) togetherWith
+                    (slideOutVertically { -it / 2 } + fadeOut(tween(100))) using SizeTransform(clip = false)
+            },
+            label = "colDensityText",
+        ) { text ->
+            Text(
+                text,
+                Modifier.padding(horizontal = 6.dp),
+                color = colors.onSurfaceVariant,
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+            )
+        }
+        IconAction(
+            Glyph.Add,
+            "增加每行列数",
+            {
+                if (columns < maxColumns) {
+                    haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                    onColumnsChange(columns + 1)
+                }
+            },
+            enabled = columns < maxColumns,
+            tint = colors.onSurfaceVariant,
+            size = 28.dp,
+            iconSize = 15.dp,
+        )
+    }
+}
+
 /**
  * Unified browse & search pinned row ported from FlClash's `GooSurface` morphing search bar:
  * tapping Search expands a capsule out of the search button across the bar while a circular `✕` cancel
@@ -990,6 +1105,7 @@ private fun BrowseOrSearchBar(
     query: String,
     results: Int,
     hasItems: Boolean,
+    useRail: Boolean,
     onSearchingChange: (Boolean) -> Unit,
     onQuery: (String) -> Unit,
     onRandom: () -> Unit,
@@ -998,6 +1114,7 @@ private fun BrowseOrSearchBar(
 ) {
     val colors = MaterialTheme.colorScheme
     val density = LocalDensity.current
+    val metrics = LocalWindowMetrics.current
     val focus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     var lockCenter by remember { mutableStateOf(Offset.Unspecified) }
@@ -1021,26 +1138,37 @@ private fun BrowseOrSearchBar(
             Row(
                 Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 6.dp)
+                    .padding(horizontal = if (useRail) metrics.pagePadding.coerceAtLeast(14.dp) else 6.dp)
                     .graphicsLayer { alpha = browseAlpha },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Spacer(Modifier.weight(1f))
-                if (hasItems) {
+                if (!useRail && hasItems) {
                     IconAction(Glyph.Shuffle, "随机漫游", onRandom)
                 }
-                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                if (useRail) {
                     if (morph <= 0.02f) {
-                        IconAction(Glyph.Search, "搜索名称、标签或链接", { onSearchingChange(true) })
+                        PrismChip(
+                            label = "搜索名称、标签或链接",
+                            selected = false,
+                            leadingGlyph = Glyph.Search,
+                            onClick = { onSearchingChange(true) },
+                        )
                     }
+                } else {
+                    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                        if (morph <= 0.02f) {
+                            IconAction(Glyph.Search, "搜索名称、标签或链接", { onSearchingChange(true) })
+                        }
+                    }
+                    IconAction(
+                        Glyph.Lock,
+                        "锁定",
+                        { onLock(lockCenter) },
+                        modifier = Modifier.onGloballyPositioned { lockCenter = it.boundsInRoot().center },
+                    )
+                    IconAction(Glyph.Settings, "设置", onSettings)
                 }
-                IconAction(
-                    Glyph.Lock,
-                    "锁定",
-                    { onLock(lockCenter) },
-                    modifier = Modifier.onGloballyPositioned { lockCenter = it.boundsInRoot().center },
-                )
-                IconAction(Glyph.Settings, "设置", onSettings)
             }
         }
 
@@ -1051,17 +1179,21 @@ private fun BrowseOrSearchBar(
             val topPx = (hPx - pillH) / 2f
             val bottomPx = topPx + pillH
 
-            // Resting search button center sits 126.dp from the right edge (Settings 48 + Lock 48 + half Search 24 + 6 margin).
-            val originCenterPx = (wPx - with(density) { 126.dp.toPx() }).coerceAtLeast(pillH)
+            val sidePad = with(density) { (if (useRail) metrics.pagePadding.coerceAtLeast(16.dp) else 14.dp).toPx() }
+            val originCenterPx = if (useRail) {
+                (wPx - sidePad - with(density) { 80.dp.toPx() }).coerceAtLeast(pillH)
+            } else {
+                (wPx - with(density) { 126.dp.toPx() }).coerceAtLeast(pillH)
+            }
             val originLeft = originCenterPx - pillH / 2f
             val originRight = originCenterPx + pillH / 2f
 
-            val sidePad = with(density) { 14.dp.toPx() }
             val gapPx = with(density) { 10.dp.toPx() }
             val targetCancelRight = wPx - sidePad
             val targetCancelLeft = targetCancelRight - pillH
-            val targetFieldLeft = sidePad
-            val targetFieldRight = (targetCancelLeft - gapPx).coerceAtLeast(targetFieldLeft + pillH)
+            val maxSearchFieldWidth = if (useRail) with(density) { 420.dp.toPx() } else Float.MAX_VALUE
+            val targetFieldRight = (targetCancelLeft - gapPx).coerceAtLeast(sidePad + pillH)
+            val targetFieldLeft = maxOf(sidePad, targetFieldRight - maxSearchFieldWidth)
 
             val minEdge = with(density) { 6.dp.toPx() }
             val fieldLeft = lerpFloat(originLeft, targetFieldLeft, morph).coerceAtLeast(minEdge)
@@ -1183,27 +1315,15 @@ private fun SortChip(
     onSort: (MediaSort) -> Unit,
     onToggleReverse: () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
     var open by remember { mutableStateOf(false) }
     val active = sort != MediaSort.Newest || reverseSort
     Box {
-        FilterChip(
+        PrismChip(
+            label = sort.labelFor(reverseSort),
             selected = active,
+            leadingGlyph = if (reverseSort) Glyph.ArrowUp else Glyph.Sort,
+            chevronExpanded = open,
             onClick = { open = true },
-            label = { Text(sort.labelFor(reverseSort), maxLines = 1) },
-            leadingIcon = {
-                Mark(
-                    if (reverseSort) Glyph.ArrowUp else Glyph.Sort,
-                    if (active) colors.onSecondaryContainer else colors.onSurfaceVariant,
-                    16.dp,
-                )
-            },
-            shape = CircleShape,
-            modifier = Modifier.elasticPress(maxScale = 1.05f, pull = 2.dp),
-            colors = FilterChipDefaults.filterChipColors(
-                selectedContainerColor = colors.secondaryContainer,
-                selectedLabelColor = colors.onSecondaryContainer,
-            ),
         )
         val sortEntries = buildList {
             add(PopupEntry.Header("排序方式"))

@@ -315,11 +315,12 @@ internal fun PlayPauseButton(
     val haptics = LocalHapticFeedback.current
     Box(
         modifier.size(size)
+            .elasticPress(maxScale = 1.08f, pull = 2.5.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
-            .clip(RoundedCornerShape(corner))
+            .clip(SquircleShape(corner))
             .background(container)
             .clickable(interactionSource = interaction, indication = ripple(), role = Role.Button) {
                 haptics.performHapticFeedback(HapticFeedbackType.ContextClick)
@@ -484,6 +485,9 @@ internal fun SharedTransitionScope.NowPlaying(
     val closing = transition.targetState != EnterExitState.Visible
     val density = LocalDensity.current
     val haptics = LocalHapticFeedback.current
+    val metrics = LocalWindowMetrics.current
+    val sideBySide = metrics.useSideBySidePlayer
+    val compactVertical = metrics.height < 580.dp
     var drag by remember { mutableFloatStateOf(0f) }
     var back by remember { mutableFloatStateOf(0f) }
     var queueOpen by remember { mutableStateOf(false) }
@@ -531,10 +535,110 @@ internal fun SharedTransitionScope.NowPlaying(
                 .clip(RoundedCornerShape(corner + with(density) { (drag / 8f).toDp() } + 28.dp * back)),
         ) { Aurora(base, accent, music.playing) }
 
+        val titleAndHeart: @Composable () -> Unit = {
+            Row(Modifier.fillMaxWidth().cascade(1), verticalAlignment = Alignment.CenterVertically) {
+                AnimatedContent(
+                    targetState = entry,
+                    contentKey = { it.id },
+                    transitionSpec = {
+                        val forward = music.index >= (music.queue.indexOfFirst { it.id == initialState.id })
+                        (slideInHorizontally { if (forward) it / 3 else -it / 3 } + fadeIn(tween(220))) togetherWith
+                            (slideOutHorizontally { if (forward) -it / 3 else it / 3 } + fadeOut(tween(160))) using SizeTransform(clip = false)
+                    },
+                    modifier = Modifier.weight(1f),
+                    label = "playerTitle",
+                ) { item ->
+                    Column {
+                        Text(
+                            item.displayTitle, color = Color.White, maxLines = 1,
+                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                            modifier = Modifier.basicMarquee(initialDelayMillis = 1_500),
+                        )
+                        Text(
+                            listOfNotNull(item.artist, item.album).joinToString(" · ").ifEmpty {
+                                when {
+                                    item.local -> "本机文件"
+                                    item.video -> "视频 · 后台播放"
+                                    else -> "媒体库音频"
+                                }
+                            },
+                            color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodyLarge,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (!entry.local) {
+                    IconAction(
+                        if (entry.marked) Glyph.HeartFilled else Glyph.Heart,
+                        if (entry.marked) "取消收藏" else "收藏",
+                        {
+                            haptics.performHapticFeedback(if (entry.marked) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
+                            model.toggleMarked(entry)
+                        },
+                        tint = if (entry.marked) FavoriteRed else Color.White.copy(alpha = 0.8f),
+                        iconSize = 26.dp,
+                    )
+                }
+            }
+        }
+
+        val seekBlock: @Composable () -> Unit = {
+            Column(Modifier.cascade(2)) {
+                WavySeekBar(
+                    position = music.position, duration = music.duration, playing = music.playing,
+                    accent = accent, track = Color.White.copy(alpha = 0.22f),
+                    onSeek = player::seekTo,
+                )
+                Row(Modifier.fillMaxWidth()) {
+                    val time = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
+                    Text(durationLabel(music.position), color = Color.White.copy(alpha = 0.7f), style = time)
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "-" + durationLabel((music.duration - music.position).coerceAtLeast(0)),
+                        color = Color.White.copy(alpha = 0.7f), style = time,
+                    )
+                }
+            }
+        }
+
+        val transportBlock: @Composable () -> Unit = {
+            val mainBtnSize = if (compactVertical) 70.dp else 84.dp
+            Row(
+                Modifier.fillMaxWidth().cascade(3),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ModeButton(Glyph.Shuffle, "随机播放", music.shuffle, accent) { player.setShuffle(!music.shuffle) }
+                IconAction(Glyph.Previous, "上一首", player::previous, tint = Color.White, size = 60.dp, iconSize = 32.dp)
+                PlayPauseButton(music.playing, player::toggle, container = accent, content = base, size = mainBtnSize)
+                IconAction(Glyph.Next, "下一首", player::next, tint = Color.White, size = 60.dp, iconSize = 32.dp)
+                ModeButton(
+                    if (music.repeat == Player.REPEAT_MODE_ONE) Glyph.RepeatOne else Glyph.Repeat,
+                    when (music.repeat) {
+                        Player.REPEAT_MODE_ONE -> "单曲循环"
+                        Player.REPEAT_MODE_ALL -> "列表循环"
+                        else -> "循环播放"
+                    },
+                    music.repeat != Player.REPEAT_MODE_OFF, accent,
+                ) { player.cycleRepeat() }
+            }
+        }
+
+        val chipsBlock: @Composable () -> Unit = {
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = 10.dp).cascade(4),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                SpeedChip(music.speed, player::setSpeed)
+                SleepChip(music, player::sleep)
+                PlayerChip(Glyph.ListBullets, "播放队列") { queueOpen = true }
+            }
+        }
+
         Column(
             Modifier.fillMaxSize()
                 .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(horizontal = 24.dp)
+                .padding(horizontal = if (sideBySide) 36.dp else 24.dp)
                 .draggable(
                     rememberDraggableState { delta -> drag = (drag + delta).coerceAtLeast(0f) },
                     Orientation.Vertical,
@@ -568,111 +672,44 @@ internal fun SharedTransitionScope.NowPlaying(
                     },
                 )
             }
-            Spacer(Modifier.weight(1f))
-            ArtCarousel(music, model, visibility, Modifier.fillMaxWidth().widthIn(max = 460.dp))
-            Spacer(Modifier.weight(1f))
-            Row(Modifier.fillMaxWidth().cascade(1), verticalAlignment = Alignment.CenterVertically) {
-                AnimatedContent(
-                    targetState = entry,
-                    contentKey = { it.id },
-                    transitionSpec = {
-                        val forward = music.index >= (music.queue.indexOfFirst { it.id == initialState.id })
-                        (slideInHorizontally { if (forward) it / 3 else -it / 3 } + fadeIn(tween(220))) togetherWith
-                            (slideOutHorizontally { if (forward) -it / 3 else it / 3 } + fadeOut(tween(160))) using SizeTransform(clip = false)
-                    },
-                    modifier = Modifier.weight(1f),
-                    label = "playerTitle",
-                ) { item ->
-                    Column {
-                        Text(
-                            item.displayTitle, color = Color.White, maxLines = 1,
-                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                            modifier = Modifier.basicMarquee(initialDelayMillis = 1_500),
-                        )
-                        Text(
-                            listOfNotNull(item.artist, item.album).joinToString(" · ").ifEmpty {
-                                when {
-                                    item.local -> "本机文件"
-                                    item.video -> "视频 · 后台播放"
-                                    else -> "媒体库音频"
-                                }
-                            },
-                            color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodyLarge,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
+            if (sideBySide) {
+                Row(
+                    Modifier.weight(1f).fillMaxWidth().widthIn(max = 1160.dp).padding(vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(42.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        Modifier.weight(0.95f).fillMaxHeight(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        ArtCarousel(music, model, visibility, Modifier.fillMaxSize().widthIn(max = 420.dp))
+                    }
+                    Column(
+                        Modifier.weight(1.05f).widthIn(max = 520.dp),
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        titleAndHeart()
+                        Spacer(Modifier.height(if (compactVertical) 12.dp else 22.dp))
+                        seekBlock()
+                        Spacer(Modifier.height(if (compactVertical) 10.dp else 20.dp))
+                        transportBlock()
+                        Spacer(Modifier.height(if (compactVertical) 12.dp else 24.dp))
+                        chipsBlock()
                     }
                 }
-                // The heart pops when it fills; files opened from the device have nothing to keep.
-                val heartPop = remember { Animatable(1f) }
-                val heartScope = rememberCoroutineScope()
-                if (!entry.local) {
-                    IconAction(
-                        if (entry.marked) Glyph.HeartFilled else Glyph.Heart,
-                        if (entry.marked) "取消收藏" else "收藏",
-                        {
-                            haptics.performHapticFeedback(if (entry.marked) HapticFeedbackType.ToggleOff else HapticFeedbackType.ToggleOn)
-                            if (!entry.marked) {
-                                heartScope.launch {
-                                    heartPop.snapTo(0.5f)
-                                    heartPop.animateTo(1f, spring(dampingRatio = 0.32f, stiffness = 520f))
-                                }
-                            }
-                            model.toggleMarked(entry)
-                        },
-                        modifier = Modifier.graphicsLayer {
-                            scaleX = heartPop.value
-                            scaleY = heartPop.value
-                        },
-                        tint = if (entry.marked) FavoriteRed else Color.White.copy(alpha = 0.8f),
-                        iconSize = 26.dp,
-                    )
+            } else {
+                Spacer(Modifier.weight(1f))
+                ArtCarousel(music, model, visibility, Modifier.weight(3.2f, fill = false).fillMaxWidth().widthIn(max = 440.dp))
+                Spacer(Modifier.weight(1f))
+                Column(Modifier.widthIn(max = 520.dp).fillMaxWidth()) {
+                    titleAndHeart()
+                    Spacer(Modifier.height(18.dp))
+                    seekBlock()
+                    Spacer(Modifier.height(14.dp))
+                    transportBlock()
+                    Spacer(Modifier.height(22.dp))
+                    chipsBlock()
                 }
-            }
-            Spacer(Modifier.height(18.dp))
-            Column(Modifier.cascade(2)) {
-                WavySeekBar(
-                    position = music.position, duration = music.duration, playing = music.playing,
-                    accent = accent, track = Color.White.copy(alpha = 0.22f),
-                    onSeek = player::seekTo,
-                )
-                Row(Modifier.fillMaxWidth()) {
-                    val time = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum")
-                    Text(durationLabel(music.position), color = Color.White.copy(alpha = 0.7f), style = time)
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "-" + durationLabel((music.duration - music.position).coerceAtLeast(0)),
-                        color = Color.White.copy(alpha = 0.7f), style = time,
-                    )
-                }
-            }
-            Spacer(Modifier.height(14.dp))
-            Row(
-                Modifier.fillMaxWidth().cascade(3),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ModeButton(Glyph.Shuffle, "随机播放", music.shuffle, accent) { player.setShuffle(!music.shuffle) }
-                IconAction(Glyph.Previous, "上一首", player::previous, tint = Color.White, size = 60.dp, iconSize = 32.dp)
-                PlayPauseButton(music.playing, player::toggle, container = accent, content = base, size = 84.dp)
-                IconAction(Glyph.Next, "下一首", player::next, tint = Color.White, size = 60.dp, iconSize = 32.dp)
-                ModeButton(
-                    if (music.repeat == Player.REPEAT_MODE_ONE) Glyph.RepeatOne else Glyph.Repeat,
-                    when (music.repeat) {
-                        Player.REPEAT_MODE_ONE -> "单曲循环"
-                        Player.REPEAT_MODE_ALL -> "列表循环"
-                        else -> "循环播放"
-                    },
-                    music.repeat != Player.REPEAT_MODE_OFF, accent,
-                ) { player.cycleRepeat() }
-            }
-            Spacer(Modifier.height(22.dp))
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 10.dp).cascade(4),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                SpeedChip(music.speed, player::setSpeed)
-                SleepChip(music, player::sleep)
-                PlayerChip(Glyph.ListBullets, "播放队列") { queueOpen = true }
             }
         }
     }
@@ -699,11 +736,12 @@ private fun SharedTransitionScope.ArtCarousel(
         }
     }
     val breathing by animateFloatAsState(if (music.playing) 1f else 0.86f, spring(dampingRatio = 0.55f, stiffness = 260f), label = "artBreath")
-    BoxWithConstraints(modifier) {
-        val side = minOf(maxWidth, 460.dp)
+    BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
+        val maxH = if (maxHeight.value.isFinite() && maxHeight > 0.dp) maxHeight else 460.dp
+        val side = minOf(maxWidth, maxH, 440.dp)
         HorizontalPager(
             state = pager,
-            modifier = Modifier.fillMaxWidth().height(side),
+            modifier = Modifier.size(side),
             pageSpacing = 20.dp,
             key = { index -> music.queue.getOrNull(index)?.id ?: index },
         ) { page ->
@@ -923,6 +961,7 @@ private fun QueueSheet(music: MusicState, model: LibraryViewModel, onDismiss: ()
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheet,
+        sheetMaxWidth = 560.dp,
         shape = SquircleShape(topStart = 30.dp, topEnd = 30.dp, bottomEnd = 0.dp, bottomStart = 0.dp),
         containerColor = colors.surfaceContainerLow,
     ) {
@@ -935,13 +974,14 @@ private fun QueueSheet(music: MusicState, model: LibraryViewModel, onDismiss: ()
             Text("${music.queue.size} 首", color = colors.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
             Spacer(Modifier.weight(1f))
             if (music.queue.isNotEmpty()) {
-                androidx.compose.material3.TextButton(
+                PrismTextButton(
                     onClick = {
                         onDismiss()
                         model.music.stop()
                     },
+                    destructive = true,
                 ) {
-                    Text("清空", color = colors.destructive, style = MaterialTheme.typography.labelLarge)
+                    Text("清空")
                 }
             }
         }

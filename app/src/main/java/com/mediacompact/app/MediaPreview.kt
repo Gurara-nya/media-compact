@@ -33,7 +33,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
@@ -57,6 +59,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -74,8 +77,10 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -200,6 +205,7 @@ internal fun SharedTransitionScope.MediaViewer(
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val useSideInspector = LocalWindowMetrics.current.useViewerSideInspector
 
     // Pages are the gallery's pictures and videos (audio opens the music player instead). When the open item is
     // deleted or filtered away, the pager keeps its position and the neighbour slides into place.
@@ -309,6 +315,10 @@ internal fun SharedTransitionScope.MediaViewer(
         model.toggleMarked(entry)
     }
 
+    val toggleDetails: (MediaEntry) -> Unit = { target ->
+        detailsFor = if (useSideInspector && detailsFor != null) null else target
+    }
+
     Box(
         Modifier.fillMaxSize()
             .then(if (closing) Modifier.clearAndSetSemantics { } else Modifier)
@@ -322,173 +332,192 @@ internal fun SharedTransitionScope.MediaViewer(
                 .graphicsLayer { alpha = shade.value * (1f - dismiss.fraction) * (1f - 0.4f * backAnimated.value) }
                 .background(Color.Black),
         )
-        HorizontalPager(
-            state = pager,
-            modifier = Modifier.fillMaxSize(),
-            beyondViewportPageCount = 1,
-            pageSpacing = 16.dp,
-            userScrollEnabled = !closing && !playerActive && !dismiss.dragging,
-            key = { index -> pagesState.value.getOrNull(index)?.id ?: index },
-        ) { index ->
-            val entry = pagesState.value.getOrNull(index) ?: return@HorizontalPager
-            val playing = entry.video && playingId == entry.id && entered
-            Box(
-                Modifier.fillMaxSize().graphicsLayer {
-                    // Neighbours sink back and dim as they slide, so paging has depth rather than a flat slide.
-                    val distance = abs((pager.currentPage - index) + pager.currentPageOffsetFraction).coerceIn(0f, 1f)
-                    val depth = 1f - 0.08f * distance
-                    scaleX = depth
-                    scaleY = depth
-                    alpha = 1f - 0.35f * distance
-                },
-            ) {
-            ViewerPage(
-                entry = entry,
-                model = model,
-                visibility = visibility,
-                shared = entry.id == current.id,
-                sharedKey = sharedKey(tileKey(section, entry.id)),
-                entered = entered,
-                zoom = zoomOf(entry.id),
-                rotationDegrees = rotations[entry.id] ?: 0,
-                dismiss = dismiss,
-                offset = pageOffset,
-                scale = pageScale,
-                gestures = !closing && !playing,
-                playing = playing,
-                onTap = { chrome = !chrome },
-                onDetails = { detailsFor = entry },
-                onDismissed = { closeAction.value() },
-                onThreshold = { haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate) },
-                onPlay = {
-                    playingId = entry.id
-                    chrome = true
-                },
-                player = if (!entry.video) null else { poster ->
-                    val list = pagesState.value
-                    val position = list.indexOfFirst { it.id == entry.id }
-                    val previous = (position - 1 downTo 0).firstNotNullOfOrNull { list[it].takeIf { item -> item.video } }
-                    val next = (position + 1 until list.size).firstNotNullOfOrNull { list[it].takeIf { item -> item.video } }
-                    VideoPreview(
-                        entry = entry,
-                        model = model,
-                        previous = previous,
-                        next = next,
-                        onOpen = { target ->
-                            playingId = target.id
-                            openAction.value(target)
+        Row(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                HorizontalPager(
+                    state = pager,
+                    modifier = Modifier.fillMaxSize(),
+                    beyondViewportPageCount = 1,
+                    pageSpacing = 16.dp,
+                    userScrollEnabled = !closing && !playerActive && !dismiss.dragging,
+                    key = { index -> pagesState.value.getOrNull(index)?.id ?: index },
+                ) { index ->
+                    val entry = pagesState.value.getOrNull(index) ?: return@HorizontalPager
+                    val playing = entry.video && playingId == entry.id && entered
+                    Box(
+                        Modifier.fillMaxSize().graphicsLayer {
+                            // Neighbours sink back and dim as they slide, so paging has depth rather than a flat slide.
+                            val distance = abs((pager.currentPage - index) + pager.currentPageOffsetFraction).coerceIn(0f, 1f)
+                            val depth = 1f - 0.08f * distance
+                            scaleX = depth
+                            scaleY = depth
+                            alpha = 1f - 0.35f * distance
                         },
-                        onClose = { closeAction.value() },
-                        onMove = { onMove(entry) },
-                        onRemove = { onRemove(entry) },
-                        onExport = { onExport(entry) },
-                        onEditTags = { onEditTags(entry) },
-                        onRename = onRename?.let { action -> { action(entry) } },
-                        onShare = onShare?.let { action -> { action(entry) } },
-                        onPlayAsAudio = onPlayAsAudio?.let { action -> { posMs, spd -> action(entry, posMs, spd) } },
-                        poster = poster,
-                    )
-                },
-            )
-            }
-        }
-
-        val showChrome = chrome && !playerActive && !dismiss.dragging && !closing
-        val chromeEntrance = with(visibility) {
-            Modifier.animateEnterExit(enter = fadeIn(tween(240, delayMillis = 140)), exit = fadeOut(tween(90)))
-        }.graphicsLayer { alpha = (1f - backAnimated.value * 3f).coerceIn(0f, 1f) }
-        AnimatedVisibility(
-            visible = showChrome,
-            modifier = Modifier.align(Alignment.TopCenter).then(chromeEntrance),
-            enter = fadeIn(tween(200)) + slideInVertically(tween(280, easing = Motion.EmphasizedDecelerate)) { -it / 3 },
-            exit = fadeOut(tween(160)) + slideOutVertically(tween(220, easing = Motion.EmphasizedAccelerate)) { -it / 3 },
-            label = "viewerTop",
-        ) {
-            ViewerTopBar(
-                entry = shown,
-                pageIndex = pager.currentPage,
-                pageCount = pages.size,
-                slideshowSec = slideshowSec,
-                onSlideshowChange = { sec ->
-                    slideshowSec = sec
-                    if (sec > 0) chrome = false
-                },
-                onRotate = if (!shown.video) {
-                    {
-                        haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
-                        rotations[shown.id] = ((rotations[shown.id] ?: 0) + 90) % 360
+                    ) {
+                        ViewerPage(
+                            entry = entry,
+                            model = model,
+                            visibility = visibility,
+                            shared = entry.id == current.id,
+                            sharedKey = sharedKey(tileKey(section, entry.id)),
+                            entered = entered,
+                            zoom = zoomOf(entry.id),
+                            rotationDegrees = rotations[entry.id] ?: 0,
+                            dismiss = dismiss,
+                            offset = pageOffset,
+                            scale = pageScale,
+                            gestures = !closing && !playing,
+                            playing = playing,
+                            onTap = { chrome = !chrome },
+                            onDetails = { toggleDetails(entry) },
+                            onDismissed = { closeAction.value() },
+                            onThreshold = { haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate) },
+                            onPlay = {
+                                playingId = entry.id
+                                chrome = true
+                            },
+                            player = if (!entry.video) null else { poster ->
+                                val list = pagesState.value
+                                val position = list.indexOfFirst { it.id == entry.id }
+                                val previous = (position - 1 downTo 0).firstNotNullOfOrNull { list[it].takeIf { item -> item.video } }
+                                val next = (position + 1 until list.size).firstNotNullOfOrNull { list[it].takeIf { item -> item.video } }
+                                VideoPreview(
+                                    entry = entry,
+                                    model = model,
+                                    previous = previous,
+                                    next = next,
+                                    onOpen = { target ->
+                                        playingId = target.id
+                                        openAction.value(target)
+                                    },
+                                    onClose = { closeAction.value() },
+                                    onMove = { onMove(entry) },
+                                    onRemove = { onRemove(entry) },
+                                    onExport = { onExport(entry) },
+                                    onEditTags = { onEditTags(entry) },
+                                    onRename = onRename?.let { action -> { action(entry) } },
+                                    onShare = onShare?.let { action -> { action(entry) } },
+                                    onPlayAsAudio = onPlayAsAudio?.let { action -> { posMs, spd -> action(entry, posMs, spd) } },
+                                    poster = poster,
+                                )
+                            },
+                        )
                     }
-                } else null,
-                onBack = { closeAction.value() },
-                onMark = { mark(shown) },
-                onEditTags = { onEditTags(shown) },
-                onRename = onRename?.let { action -> { action(shown) } },
-                onShare = onShare?.let { action -> { action(shown) } },
-                onMove = { onMove(shown) },
-                onExport = { onExport(shown) },
-                onRemove = { onRemove(shown) },
-                onDetails = { detailsFor = shown },
-            )
-        }
-        AnimatedVisibility(
-            visible = slideshowSec > 0 && !showChrome && !closing,
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                .padding(top = 12.dp, end = 14.dp),
-            enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.86f),
-            exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.86f),
-            label = "slideshowPill",
-        ) {
-            Surface(
-                onClick = {
-                    slideshowSec = 0
-                    chrome = true
-                },
-                color = Color.Black.copy(alpha = 0.56f),
-                contentColor = Color.White,
-                shape = CircleShape,
-            ) {
-                Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Mark(Glyph.Slideshow, Color(0xFFB5C3FF), 15.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text("幻灯片 ${slideshowSec}s", style = MaterialTheme.typography.labelMedium)
+                }
+
+                val showChrome = chrome && !playerActive && !dismiss.dragging && !closing
+                val chromeEntrance = with(visibility) {
+                    Modifier.animateEnterExit(enter = fadeIn(tween(240, delayMillis = 140)), exit = fadeOut(tween(90)))
+                }.graphicsLayer { alpha = (1f - backAnimated.value * 3f).coerceIn(0f, 1f) }
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showChrome,
+                    modifier = Modifier.align(Alignment.TopCenter).then(chromeEntrance),
+                    enter = fadeIn(tween(200)) + slideInVertically(tween(280, easing = Motion.EmphasizedDecelerate)) { -it / 3 },
+                    exit = fadeOut(tween(160)) + slideOutVertically(tween(220, easing = Motion.EmphasizedAccelerate)) { -it / 3 },
+                    label = "viewerTop",
+                ) {
+                    ViewerTopBar(
+                        entry = shown,
+                        pageIndex = pager.currentPage,
+                        pageCount = pages.size,
+                        slideshowSec = slideshowSec,
+                        onSlideshowChange = { sec ->
+                            slideshowSec = sec
+                            if (sec > 0) chrome = false
+                        },
+                        onRotate = if (!shown.video) {
+                            {
+                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                rotations[shown.id] = ((rotations[shown.id] ?: 0) + 90) % 360
+                            }
+                        } else null,
+                        onBack = { closeAction.value() },
+                        onMark = { mark(shown) },
+                        onEditTags = { onEditTags(shown) },
+                        onRename = onRename?.let { action -> { action(shown) } },
+                        onShare = onShare?.let { action -> { action(shown) } },
+                        onMove = { onMove(shown) },
+                        onExport = { onExport(shown) },
+                        onRemove = { onRemove(shown) },
+                        onDetails = { toggleDetails(shown) },
+                    )
+                }
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = slideshowSec > 0 && !showChrome && !closing,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                        .padding(top = 12.dp, end = 14.dp),
+                    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.86f),
+                    exit = fadeOut(tween(140)) + scaleOut(targetScale = 0.86f),
+                    label = "slideshowPill",
+                ) {
+                    Surface(
+                        onClick = {
+                            slideshowSec = 0
+                            chrome = true
+                        },
+                        color = Color.Black.copy(alpha = 0.56f),
+                        contentColor = Color.White,
+                        shape = CircleShape,
+                    ) {
+                        Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Mark(Glyph.Slideshow, Color(0xFFB5C3FF), 15.dp)
+                            Spacer(Modifier.width(6.dp))
+                            Text("幻灯片 ${slideshowSec}s", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showChrome,
+                    modifier = Modifier.align(Alignment.BottomCenter).then(chromeEntrance),
+                    enter = fadeIn(tween(200)) + slideInVertically(tween(280, easing = Motion.EmphasizedDecelerate)) { it / 3 },
+                    exit = fadeOut(tween(160)) + slideOutVertically(tween(220, easing = Motion.EmphasizedAccelerate)) { it / 3 },
+                    label = "viewerBottom",
+                ) {
+                    ViewerBottomBar(
+                        entry = shown,
+                        pages = pages,
+                        currentPage = pager.currentPage,
+                        model = model,
+                        busy = busy,
+                        inspectorActive = useSideInspector && detailsFor != null,
+                        onSelectPage = { idx ->
+                            if (idx != pager.currentPage && idx in pages.indices) {
+                                haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
+                                scope.launch { pager.animateScrollToPage(idx) }
+                            }
+                        },
+                        onOpenLink = onOpenLink,
+                        onMark = { mark(shown) },
+                        onEditTags = { onEditTags(shown) },
+                        onShare = onShare?.let { action -> { action(shown) } },
+                        onDetails = { toggleDetails(shown) },
+                        onExport = { onExport(shown) },
+                        onRemove = { onRemove(shown) },
+                    )
                 }
             }
-        }
-        AnimatedVisibility(
-            visible = showChrome,
-            modifier = Modifier.align(Alignment.BottomCenter).then(chromeEntrance),
-            enter = fadeIn(tween(200)) + slideInVertically(tween(280, easing = Motion.EmphasizedDecelerate)) { it / 3 },
-            exit = fadeOut(tween(160)) + slideOutVertically(tween(220, easing = Motion.EmphasizedAccelerate)) { it / 3 },
-            label = "viewerBottom",
-        ) {
-            ViewerBottomBar(
-                entry = shown,
-                pages = pages,
-                currentPage = pager.currentPage,
-                model = model,
-                busy = busy,
-                onSelectPage = { idx ->
-                    if (idx != pager.currentPage && idx in pages.indices) {
-                        haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
-                        scope.launch { pager.animateScrollToPage(idx) }
-                    }
-                },
-                onOpenLink = onOpenLink,
-                onMark = { mark(shown) },
-                onEditTags = { onEditTags(shown) },
-                onShare = onShare?.let { action -> { action(shown) } },
-                onDetails = { detailsFor = shown },
-                onExport = { onExport(shown) },
-                onRemove = { onRemove(shown) },
-            )
+
+            AnimatedVisibility(
+                visible = useSideInspector && detailsFor != null && !closing,
+                enter = slideInHorizontally(spring(dampingRatio = 0.85f, stiffness = 420f)) { it } + fadeIn(tween(180)),
+                exit = slideOutHorizontally(tween(200, easing = Motion.EmphasizedAccelerate)) { it } + fadeOut(tween(150)),
+                label = "sideInspector",
+            ) {
+                DetailsSidePanel(
+                    entry = shown,
+                    model = model,
+                    onClose = { detailsFor = null },
+                )
+            }
         }
     }
-    detailsFor?.let { entry ->
-        // Show the current copy of the entry so label edits made meanwhile appear in the sheet.
-        val current = pages.firstOrNull { it.id == entry.id } ?: entry
-        DetailsSheet(current, model) { detailsFor = null }
+    if (!useSideInspector) {
+        detailsFor?.let { entry ->
+            val currentEntry = pages.firstOrNull { it.id == entry.id } ?: entry
+            DetailsSheet(currentEntry, model) { detailsFor = null }
+        }
     }
 }
 
@@ -893,15 +922,17 @@ private class DismissState {
 private fun PlayButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.88f else 1f, spring(dampingRatio = 0.5f, stiffness = 600f), label = "playScale")
+    val scale by animateFloatAsState(if (pressed) 0.90f else 1f, spring(dampingRatio = 0.5f, stiffness = 600f), label = "playScale")
+    val corner by animateDpAsState(if (pressed) 24.dp else 38.dp, spring(dampingRatio = 0.65f, stiffness = 540f), label = "playCorner")
     Box(
         modifier.size(76.dp)
+            .elasticPress(maxScale = 1.09f, pull = 3.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
-            .shadow(16.dp, CircleShape)
-            .clip(CircleShape)
+            .shadow(16.dp, SquircleShape(corner))
+            .clip(SquircleShape(corner))
             .background(Color.White.copy(alpha = 0.94f))
             .clickable(interactionSource = interaction, indication = ripple(), role = Role.Button, onClick = onClick)
             .semantics { contentDescription = "播放视频" },
@@ -1022,6 +1053,7 @@ private fun ViewerBottomBar(
     currentPage: Int,
     model: LibraryViewModel,
     busy: Boolean,
+    inspectorActive: Boolean = false,
     onSelectPage: (Int) -> Unit,
     onOpenLink: ((String) -> Unit)?,
     onMark: () -> Unit,
@@ -1071,12 +1103,17 @@ private fun ViewerBottomBar(
             Spacer(Modifier.height(8.dp))
         }
         Row(
-            Modifier.fillMaxWidth(),
+            Modifier.widthIn(max = 620.dp).fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
             if (entry.local) {
                 if (onShare != null) ViewerAction(Glyph.Share, "分享", onShare)
-                ViewerAction(Glyph.Info, "详情", onDetails)
+                ViewerAction(
+                    Glyph.Info,
+                    "详情",
+                    onDetails,
+                    tint = if (inspectorActive) Color(0xFFB5C3FF) else Color.White,
+                )
             } else {
                 ViewerAction(
                     if (entry.marked) Glyph.HeartFilled else Glyph.Heart,
@@ -1086,7 +1123,12 @@ private fun ViewerBottomBar(
                 )
                 ViewerAction(Glyph.Tag, "标签", onEditTags)
                 if (onShare != null) ViewerAction(Glyph.Share, "分享", onShare)
-                ViewerAction(Glyph.Info, "详情", onDetails)
+                ViewerAction(
+                    Glyph.Info,
+                    "详情",
+                    onDetails,
+                    tint = if (inspectorActive) Color(0xFFB5C3FF) else Color.White,
+                )
                 ViewerAction(Glyph.Export, "导出", onExport, enabled = !busy)
                 ViewerAction(Glyph.Trash, "删除", onRemove)
             }
@@ -1210,76 +1252,159 @@ private fun DetailsSheet(entry: MediaEntry, model: LibraryViewModel, onDismiss: 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(),
+        sheetMaxWidth = 560.dp,
         shape = SquircleShape(topStart = 30.dp, topEnd = 30.dp, bottomEnd = 0.dp, bottomStart = 0.dp),
         containerColor = colors.surfaceContainerLow,
     ) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 20.dp, end = 20.dp, bottom = 20.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    entry.name,
-                    Modifier.weight(1f).padding(horizontal = 4.dp),
-                    style = MaterialTheme.typography.titleLarge,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                IconAction(Glyph.Copy, "复制文件名", { copyText("文件名", entry.name) }, tint = colors.onSurfaceVariant, size = 40.dp, iconSize = 18.dp)
+        DetailsContentBody(entry = entry, model = model, modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 20.dp, end = 20.dp, bottom = 20.dp))
+    }
+}
+
+/**
+ * Docked right-hand live inspector panel for tablets and wide screens (`width >= 840.dp`).
+ * Stays beside the media stage without dimming or covering the photo, and updates live as pages change.
+ */
+@Composable
+private fun DetailsSidePanel(
+    entry: MediaEntry,
+    model: LibraryViewModel,
+    onClose: () -> Unit,
+) {
+    val darkColors = rememberDarkInspectorColorScheme()
+    MaterialTheme(colorScheme = darkColors) {
+        androidx.compose.runtime.CompositionLocalProvider(
+            androidx.compose.material3.LocalContentColor provides darkColors.onSurface,
+            LocalIsDarkTheme provides true,
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .width(348.dp),
+                color = darkColors.surfaceContainerLow,
+                contentColor = darkColors.onSurface,
+            ) {
+                Row(Modifier.fillMaxSize()) {
+                    Box(
+                        Modifier
+                            .fillMaxHeight()
+                            .width(0.8.dp)
+                            .background(darkColors.hairlineDivider),
+                    )
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.End))
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "详细信息",
+                                Modifier.weight(1f).padding(start = 4.dp),
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            IconAction(Glyph.Close, "关闭信息栏", onClose, size = 38.dp, iconSize = 18.dp)
+                        }
+                        DetailsContentBody(entry = entry, model = model, modifier = Modifier.fillMaxWidth())
+                    }
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun DetailsContentBody(
+    entry: MediaEntry,
+    model: LibraryViewModel,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    val clipboard = remember { context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
+    val details by produceState<MediaDetails?>(null, entry.id) { value = model.details(entry) }
+    val kind = when {
+        entry.video -> "视频"
+        entry.audio -> "音频"
+        else -> "图片"
+    }
+    val size = Formatter.formatFileSize(context, entry.bytes)
+
+    fun copyText(label: String, text: String) {
+        clipboard?.setPrimaryClip(ClipData.newPlainText(label, text))
+        model.notify("已复制$label")
+    }
+
+    Column(modifier) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "$kind · $size", Modifier.padding(start = 4.dp, top = 4.dp, bottom = 16.dp),
-                color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+                entry.name,
+                Modifier.weight(1f).padding(horizontal = 4.dp),
+                style = MaterialTheme.typography.titleLarge,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
-            SettingsGroup {
-                DetailRow(Glyph.Info, "类型", entry.mime)
+            IconAction(Glyph.Copy, "复制文件名", { copyText("文件名", entry.name) }, tint = colors.onSurfaceVariant, size = 40.dp, iconSize = 18.dp)
+        }
+        Text(
+            "$kind · $size", Modifier.padding(start = 4.dp, top = 4.dp, bottom = 16.dp),
+            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
+        )
+        SettingsGroup {
+            DetailRow(Glyph.Info, "类型", entry.mime)
+            SettingsGroupDivider(insetStart = 50.dp)
+            DetailRow(Glyph.Storage, "大小", size)
+            details?.let { info ->
+                if (info.width != null && info.height != null) {
+                    SettingsGroupDivider(insetStart = 50.dp)
+                    val dims = "${info.width} × ${info.height}"
+                    DetailRow(Glyph.Display, "尺寸", dims, onCopy = { copyText("尺寸", dims) })
+                }
+                if (info.bitrate != null && info.bitrate > 0) {
+                    SettingsGroupDivider(insetStart = 50.dp)
+                    DetailRow(Glyph.Speed, "码率", "${info.bitrate / 1000} kbps")
+                }
+            }
+            if (entry.duration > 0) {
                 SettingsGroupDivider(insetStart = 50.dp)
-                DetailRow(Glyph.Storage, "大小", size)
-                details?.let { info ->
-                    if (info.width != null && info.height != null) {
-                        SettingsGroupDivider(insetStart = 50.dp)
-                        val dims = "${info.width} × ${info.height}"
-                        DetailRow(Glyph.Display, "尺寸", dims, onCopy = { copyText("尺寸", dims) })
-                    }
-                    if (info.bitrate != null && info.bitrate > 0) {
-                        SettingsGroupDivider(insetStart = 50.dp)
-                        DetailRow(Glyph.Speed, "码率", "${info.bitrate / 1000} kbps")
-                    }
-                }
-                if (entry.duration > 0) {
-                    SettingsGroupDivider(insetStart = 50.dp)
-                    DetailRow(Glyph.Play, "时长", durationLabel(entry.duration))
-                }
-                if (entry.imported > 0) {
-                    SettingsGroupDivider(insetStart = 50.dp)
-                    DetailRow(
-                        Glyph.Restore, "导入时间",
-                        DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(entry.imported)),
-                    )
-                }
-                entry.link?.let { link ->
-                    SettingsGroupDivider(insetStart = 50.dp)
-                    DetailRow(
-                        Glyph.Link,
-                        "链接",
-                        link,
-                        onClick = {
-                            runCatching {
-                                context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link)))
-                            }
-                        },
-                        onCopy = { copyText("链接", link) },
-                    )
-                }
-                if (entry.video && entry.covers.isNotEmpty()) {
-                    SettingsGroupDivider(insetStart = 50.dp)
-                    DetailRow(Glyph.Stack, "封面", "${entry.covers.size} 张")
-                }
+                DetailRow(Glyph.Play, "时长", durationLabel(entry.duration))
+            }
+            if (entry.imported > 0) {
                 SettingsGroupDivider(insetStart = 50.dp)
-                if (entry.local) {
-                    DetailRow(Glyph.Folder, "位置", "本机文件，未加入媒体库")
-                } else {
-                    DetailRow(Glyph.Tag, "标签", entry.tags.joinToString("、") { it.name }.ifEmpty { "无" })
-                    SettingsGroupDivider(insetStart = 50.dp)
-                    DetailRow(if (entry.marked) Glyph.HeartFilled else Glyph.Heart, "收藏", if (entry.marked) "已收藏" else "未收藏")
-                }
+                DetailRow(
+                    Glyph.Restore, "导入时间",
+                    DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(entry.imported)),
+                )
+            }
+            entry.link?.let { link ->
+                SettingsGroupDivider(insetStart = 50.dp)
+                DetailRow(
+                    Glyph.Link,
+                    "链接",
+                    link,
+                    onClick = {
+                        runCatching {
+                            context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link)))
+                        }
+                    },
+                    onCopy = { copyText("链接", link) },
+                )
+            }
+            if (entry.video && entry.covers.isNotEmpty()) {
+                SettingsGroupDivider(insetStart = 50.dp)
+                DetailRow(Glyph.Stack, "封面", "${entry.covers.size} 张")
+            }
+            SettingsGroupDivider(insetStart = 50.dp)
+            if (entry.local) {
+                DetailRow(Glyph.Folder, "位置", "本机文件，未加入媒体库")
+            } else {
+                DetailRow(Glyph.Tag, "标签", entry.tags.joinToString("、") { it.name }.ifEmpty { "无" })
+                SettingsGroupDivider(insetStart = 50.dp)
+                DetailRow(if (entry.marked) Glyph.HeartFilled else Glyph.Heart, "收藏", if (entry.marked) "已收藏" else "未收藏")
             }
         }
     }

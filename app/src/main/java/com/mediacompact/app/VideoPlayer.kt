@@ -877,7 +877,7 @@ private fun VideoSession(
                             status.failed -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text("无法播放这段视频", color = PlayerText, style = MaterialTheme.typography.titleMedium)
                                 Spacer(Modifier.height(12.dp))
-                                FilledTonalButton(onClick = ::togglePlayback) { Text("重试") }
+                                PrismTonalButton(onClick = ::togglePlayback) { Text("重试") }
                             }
                             status.buffering && scrub == null -> LoadingIndicator(Modifier.size(64.dp), color = PlayerText)
                             else -> Row(horizontalArrangement = Arrangement.spacedBy(28.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -891,11 +891,12 @@ private fun VideoSession(
 
                 val duration = status.duration
                 val position = dragPosition ?: scrub?.let { (it.toDouble() * duration).roundToLong() } ?: status.position
+                val widePlayerPad = if (LocalWindowMetrics.current.width >= 840.dp) 24.dp else 8.dp
                 Column(
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f), Color.Black.copy(alpha = 0.78f))))
                         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                        .padding(start = 8.dp, end = 8.dp, top = 40.dp, bottom = 4.dp),
+                        .padding(start = widePlayerPad, end = widePlayerPad, top = 40.dp, bottom = 6.dp),
                 ) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(durationLabel(position), color = PlayerText, style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"))
@@ -966,13 +967,13 @@ private fun VideoSession(
                         VideoTool(Glyph.Next, "下一个视频", next != null) { next?.let(onOpen) }
                         Spacer(Modifier.weight(1f))
                         Box {
-                            TextButton(
+                            PrismTextButton(
                                 onClick = { speedMenu = true; reveal() },
-                                contentPadding = PaddingValues(horizontal = 12.dp),
+                                contentColor = if (options.speed != 1f) PlayerAccent else PlayerText,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
                                 Text(
                                     speedLabel(options.speed),
-                                    color = if (options.speed != 1f) PlayerAccent else PlayerText,
                                     style = MaterialTheme.typography.labelLarge,
                                     modifier = Modifier.semantics { contentDescription = "播放倍速" },
                                 )
@@ -1119,7 +1120,10 @@ private fun VideoSession(
         ) {
             Surface(
                 onClick = { locked = false; reveal() },
-                color = Color.Black.copy(alpha = 0.55f), contentColor = PlayerText, shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.58f),
+                contentColor = PlayerText,
+                shape = CircleShape,
+                modifier = Modifier.elasticPress(maxScale = 1.07f, pull = 2.dp),
             ) {
                 Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Mark(Glyph.Unlock, PlayerText, 18.dp)
@@ -1144,10 +1148,13 @@ private fun VideoSession(
                     Spacer(Modifier.width(8.dp))
                     Text("未连接耳机，已静音播放", style = MaterialTheme.typography.labelLarge)
                     Spacer(Modifier.width(4.dp))
-                    TextButton(onClick = {
-                        speakerAllowed = true
-                        muteWarning = false
-                    }) { Text("外放", color = PlayerAccent, style = MaterialTheme.typography.labelLarge) }
+                    PrismTextButton(
+                        onClick = {
+                            speakerAllowed = true
+                            muteWarning = false
+                        },
+                        contentColor = PlayerAccent,
+                    ) { Text("外放", style = MaterialTheme.typography.labelLarge) }
                 }
             }
         }
@@ -1341,8 +1348,16 @@ private fun VideoThumb(active: Boolean) {
 @Composable
 private fun PlayPauseButton(playing: Boolean, finished: Boolean, onClick: () -> Unit) {
     val label = if (playing) "暂停" else if (finished) "重播" else "播放"
+    val corner by animateDpAsState(
+        if (playing) 24.dp else 38.dp,
+        spring(dampingRatio = 0.62f, stiffness = 420f),
+        label = "videoPlayCorner",
+    )
     Box(
-        Modifier.size(76.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.36f))
+        Modifier.size(76.dp)
+            .elasticPress(maxScale = 1.09f, pull = 3.dp)
+            .clip(SquircleShape(corner))
+            .background(Color.Black.copy(alpha = 0.40f))
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
@@ -1367,7 +1382,10 @@ private fun PlayPauseButton(playing: Boolean, finished: Boolean, onClick: () -> 
 @Composable
 private fun SkipButton(glyph: Glyph, label: String, enabled: Boolean, onClick: () -> Unit) {
     Box(
-        Modifier.size(56.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.28f))
+        Modifier.size(56.dp)
+            .elasticPress(enabled = enabled, maxScale = 1.11f, pull = 2.5.dp)
+            .clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.30f))
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label }
             .alpha(if (enabled) 1f else 0.4f),

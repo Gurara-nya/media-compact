@@ -149,6 +149,9 @@ internal class MediaLibrary(private val context: Context) {
     private val memoryThumbnails = object : LruCache<String, Bitmap>(20 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
+    private val memoryPictures = object : LruCache<String, Bitmap>(40 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
+    }
 
     fun recover() {
         val db = database.writableDatabase
@@ -624,7 +627,21 @@ internal class MediaLibrary(private val context: Context) {
         database.writableDatabase.delete("video_markers", "media_id = ? AND id = ?", arrayOf(id, markerId))
     }
 
-    suspend fun add(uri: Uri, grantFlags: Int = 0): String {
+    fun inspectSourceMeta(uri: Uri): Pair<String, Long> {
+        var name: String? = null
+        var bytes = 0L
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    if (!cursor.isNull(0)) name = cursor.getString(0)
+                    if (!cursor.isNull(1)) bytes = cursor.getLong(1).coerceAtLeast(0L)
+                }
+            }
+        }
+        return (name?.takeIf { it.isNotBlank() } ?: "未命名媒体") to bytes
+    }
+
+    suspend fun add(uri: Uri, grantFlags: Int = 0, onBytesWritten: ((Long) -> Unit)? = null): String {
         val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
         }?.takeIf { it.isNotBlank() } ?: "未命名媒体"
@@ -633,7 +650,7 @@ internal class MediaLibrary(private val context: Context) {
             ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase(Locale.ROOT))
         if (mime == null || !supportedMime(mime)) throw IOException("Unsupported media type")
         val source = resolver.openInputStream(uri) ?: throw IOException("Media could not be opened")
-        val id = source.use { stage(name, mime, it, uri) }
+        val id = source.use { stage(name, mime, it, uri, onBytesWritten) }
         try {
             SourceDocuments.retain(context, uri, grantFlags)
             publishStaged(listOf(id))
@@ -644,7 +661,13 @@ internal class MediaLibrary(private val context: Context) {
         }
     }
 
-    private suspend fun stage(name: String, mime: String, input: InputStream, sourceUri: Uri?): String {
+    private suspend fun stage(
+        name: String,
+        mime: String,
+        input: InputStream,
+        sourceUri: Uri?,
+        onBytesWritten: ((Long) -> Unit)? = null,
+    ): String {
 
         val id = UUID.randomUUID().toString()
         val db = database.writableDatabase
@@ -669,6 +692,7 @@ internal class MediaLibrary(private val context: Context) {
                     output.write(buffer, 0, length)
                     hash.update(buffer, 0, length)
                     size += length
+                    onBytesWritten?.invoke(size)
                 }
             }
             if (size == 0L) throw IOException("Empty media")
@@ -721,7 +745,12 @@ internal class MediaLibrary(private val context: Context) {
      * Writes every item, including pictures stacked as covers (which the grid hides), with favourite, tags, time
      * markers, link and cover bindings, plus the app [settings].
      */
-    suspend fun backup(uri: Uri, password: CharArray, settings: Map<String, String>) {
+    suspend fun backup(
+        uri: Uri,
+        password: CharArray,
+        settings: Map<String, String>,
+        onProgress: ((index: Int, total: Int, name: String, writtenBytes: Long, totalBytes: Long) -> Unit)? = null,
+    ) {
         val destination = resolver.openOutputStream(uri, "wt") ?: throw IOException("Unable to open backup target")
         destination.use { output ->
             val db = database.readableDatabase
@@ -730,7 +759,14 @@ internal class MediaLibrary(private val context: Context) {
                 db.rawQuery("SELECT $COLUMNS FROM media WHERE state = 'ready' ORDER BY imported, id", null)
                     .use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.entry()) } },
             )
-            VaultBackup.write(output, password, settings, media, { if (it.video) videoMarkers(it.id) else emptyList() }) {
+            VaultBackup.write(
+                destination = output,
+                password = password,
+                settings = settings,
+                media = media,
+                markers = { if (it.video) videoMarkers(it.id) else emptyList() },
+                onProgress = onProgress,
+            ) {
                 crypto.input(original(it.id), it.id)
             }
         }
@@ -739,17 +775,36 @@ internal class MediaLibrary(private val context: Context) {
     /** What a restore added: how many items, and the settings the backup carried (empty for older backups). */
     data class Restored(val count: Int, val settings: Map<String, String>)
 
-    suspend fun restore(uri: Uri, password: CharArray): Restored {
+    suspend fun restore(
+        uri: Uri,
+        password: CharArray,
+        onProgress: ((index: Int, total: Int, name: String, itemDoneBytes: Long, itemTotalBytes: Long) -> Unit)? = null,
+    ): Restored {
         val input = resolver.openInputStream(uri) ?: throw IOException("Unable to open backup")
         val staged = mutableListOf<String>()
         // Covers point at items by their id in the backed-up library; ids are new here, so bind once all are in.
         val restoredIds = HashMap<String, String>()
         val stacks = mutableListOf<Pair<String, List<String>>>()
         var settings = emptyMap<String, String>()
+        var currentIndex = 0
+        var totalRecords = 0
+        var currentRecordBytes = 0L
         try {
             input.use { source ->
-                VaultBackup.read(source, password, onSettings = { settings = it }) { name, mime, annotations, payload ->
-                    val id = stage(name, mime, payload, null)
+                VaultBackup.read(
+                    source = source,
+                    password = password,
+                    onSettings = { settings = it },
+                    onRecord = { idx, total, recName, recBytes ->
+                        currentIndex = idx
+                        totalRecords = total
+                        currentRecordBytes = recBytes
+                        onProgress?.invoke(idx, total, recName, 0L, recBytes)
+                    },
+                ) { name, mime, annotations, payload ->
+                    val id = stage(name, mime, payload, null) { written ->
+                        onProgress?.invoke(currentIndex, totalRecords, name, written, currentRecordBytes)
+                    }
                     staged += id
                     annotations.key?.let { restoredIds[it] = id }
                     if (annotations.covers.isNotEmpty()) stacks += id to annotations.covers
@@ -954,23 +1009,31 @@ internal class MediaLibrary(private val context: Context) {
         "SELECT played_ms FROM media WHERE id = ? AND state = 'ready'", arrayOf(id),
     ).use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
-    suspend fun export(entry: MediaEntry, uri: Uri) {
+    suspend fun export(entry: MediaEntry, uri: Uri, onBytesWritten: ((Long) -> Unit)? = null) {
         val job = currentCoroutineContext()
         val destination = resolver.openOutputStream(uri, "wt") ?: throw IOException("Unable to open export target")
         destination.use { output ->
             crypto.input(original(entry.id), entry.id).use { input ->
                 val buffer = ByteArray(256 * 1024)
+                var written = 0L
                 while (true) {
                     job.ensureActive()
                     val size = input.read(buffer)
                     if (size == -1) break
                     output.write(buffer, 0, size)
+                    written += size
+                    onBytesWritten?.invoke(written)
                 }
             }
         }
     }
 
-    suspend fun exportToDirectory(entry: MediaEntry, treeUri: Uri, usedNames: MutableSet<String>) {
+    suspend fun exportToDirectory(
+        entry: MediaEntry,
+        treeUri: Uri,
+        usedNames: MutableSet<String>,
+        onBytesWritten: ((Long) -> Unit)? = null,
+    ) {
         val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
         val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
         val stem = entry.name.substringBeforeLast('.', entry.name).ifBlank { "media" }
@@ -983,7 +1046,7 @@ internal class MediaLibrary(private val context: Context) {
         }
         val target = DocumentsContract.createDocument(resolver, parentUri, entry.mime, candidate)
             ?: throw IOException("Unable to create document in folder")
-        export(entry, target)
+        export(entry, target, onBytesWritten)
     }
 
     private suspend fun digest(source: InputStream, expected: Long): ByteArray = source.use { input ->
@@ -1007,7 +1070,11 @@ internal class MediaLibrary(private val context: Context) {
 
     fun channel(entry: MediaEntry) = crypto.channel(original(entry.id), entry.id)
 
-    fun cachedThumbnail(id: String): Bitmap? = memoryThumbnails.get(id)
+    fun cachedThumbnail(id: String): Bitmap? = memoryThumbnails.get(id)?.takeUnless { it.isRecycled }
+
+    fun cachedPicture(id: String): Bitmap? = memoryPictures.get(id)?.takeUnless { it.isRecycled }
+
+    fun clearMemoryPictures() = memoryPictures.evictAll()
 
     /** The picture the grid shows for an item: a stacked video shows its top cover. */
     fun thumbnail(entry: MediaEntry): Bitmap? = entry.cover?.let(::storedThumbnail) ?: frame(entry)
@@ -1024,8 +1091,14 @@ internal class MediaLibrary(private val context: Context) {
         return image
     }
 
-    fun image(entry: MediaEntry, maxSize: Int): Bitmap? =
-        if (entry.local) local.image(entry, maxSize) else decodeOriented({ crypto.input(original(entry.id), entry.id) }, maxSize)
+    fun image(entry: MediaEntry, maxSize: Int): Bitmap? {
+        if (maxSize == 2304) {
+            memoryPictures.get(entry.id)?.takeUnless { it.isRecycled }?.let { return it }
+        }
+        val decoded = if (entry.local) local.image(entry, maxSize) else decodeOriented({ crypto.input(original(entry.id), entry.id) }, maxSize)
+        if (decoded != null && maxSize == 2304) memoryPictures.put(entry.id, decoded)
+        return decoded
+    }
 
     /** Duration, tags and a stored thumbnail for a freshly staged original; never throws. */
     private fun createPreview(entry: MediaEntry): Preview {
@@ -1143,6 +1216,7 @@ internal class MediaLibrary(private val context: Context) {
 
     private fun purge(id: String) {
         memoryThumbnails.remove(id)
+        memoryPictures.remove(id)
         listOf(original(id), originalPart(id), thumbnailFile(id), thumbnailPart(id)).forEach {
             Files.deleteIfExists(it.toPath())
         }

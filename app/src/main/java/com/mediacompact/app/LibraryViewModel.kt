@@ -20,6 +20,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+internal enum class TransferKind { Import, Export, Backup, Restore }
+
+internal data class TransferProgress(
+    val kind: TransferKind,
+    val title: String,
+    val fileName: String? = null,
+    val sizeLabel: String? = null,
+    val fraction: Float? = null,
+    val cancellable: Boolean = false,
+)
+
 internal data class LibraryState(
     val filter: MediaFilter = MediaFilter.All,
     val sort: MediaSort = MediaSort.Newest,
@@ -40,6 +51,7 @@ internal data class LibraryState(
     val loadFailed: Boolean = false,
     val busy: String? = null,
     val progress: Float? = null,
+    val transfer: TransferProgress? = null,
     val message: String? = null,
     val batchMoveIds: List<String> = emptyList(),
     val opened: MediaEntry? = null,
@@ -361,6 +373,22 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
+    private fun formatBytePair(done: Long, total: Long): String {
+        val app = getApplication<Application>()
+        val doneStr = android.text.format.Formatter.formatShortFileSize(app, done.coerceAtLeast(0L))
+        return if (total > 0L) {
+            "$doneStr / ${android.text.format.Formatter.formatShortFileSize(app, total.coerceAtLeast(done))}"
+        } else {
+            doneStr
+        }
+    }
+
+    fun cancelTransfer() {
+        if (state.value.transfer?.cancellable == true) {
+            writeJob?.cancel()
+        }
+    }
+
     fun add(
         uris: List<Uri>,
         grantFlags: Int = 0,
@@ -374,39 +402,84 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         writeJob = viewModelScope.launch {
             var imported = 0
             val movable = mutableListOf<String>()
-            uris.forEachIndexed { index, uri ->
-                mutableState.update {
-                    it.copy(busy = "正在添加 ${index + 1} / ${uris.size}", progress = index / uris.size.toFloat())
-                }
-                try {
-                    val authorized = withContext(Dispatchers.IO) {
-                        prepareCatalog()
-                        val id = library.add(uri, grantFlags)
-                        if (initialMarked || initialTags.isNotEmpty()) {
-                            runCatching { library.updateLabels(id, marked = if (initialMarked) true else null, tags = initialTags.takeIf { it.isNotEmpty() }) }
+            try {
+                val metas = withContext(Dispatchers.IO) { uris.map(library::inspectSourceMeta) }
+                val totalBytes = metas.sumOf { it.second.coerceAtLeast(0L) }
+                var completedBytes = 0L
+                var lastEmitAt = 0L
+
+                uris.forEachIndexed { index, uri ->
+                    val (fileName, expectedFileBytes) = metas[index]
+                    val title = if (uris.size == 1) "正在导入媒体" else "正在导入 ${index + 1} / ${uris.size}"
+
+                    fun publishImportProgress(fileDone: Long, force: Boolean = false) {
+                        val now = SystemClock.uptimeMillis()
+                        if (!force && now - lastEmitAt < 32L) return
+                        lastEmitAt = now
+                        val totalDone = completedBytes + fileDone.coerceAtLeast(0L)
+                        val fraction = when {
+                            totalBytes > 0L -> (totalDone.toFloat() / totalBytes.coerceAtLeast(totalDone)).coerceIn(0f, 0.995f)
+                            expectedFileBytes > 0L -> ((index + (fileDone.toFloat() / expectedFileBytes).coerceIn(0f, 1f)) / uris.size).coerceIn(0f, 0.995f)
+                            else -> (index.toFloat() / uris.size).coerceIn(0f, 0.99f)
                         }
-                        if (validLink != null) runCatching { library.setLink(id, validLink) }
-                        runCatching { library.authorizedRemoval(id) }.getOrNull()
-                            ?.takeIf { it.access == SourceAccess.Document }
+                        mutableState.update {
+                            it.copy(
+                                busy = title,
+                                progress = fraction,
+                                transfer = TransferProgress(
+                                    kind = TransferKind.Import,
+                                    title = title,
+                                    fileName = fileName,
+                                    sizeLabel = formatBytePair(totalDone, totalBytes),
+                                    fraction = fraction,
+                                    cancellable = true,
+                                ),
+                            )
+                        }
                     }
-                    authorized?.let { movable += it.media.id }
-                    imported++
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Exception) {
-                    // Keep importing the other selections if one URI is unreadable.
+
+                    publishImportProgress(0L, force = true)
+                    var actualWritten = 0L
+                    try {
+                        val authorized = withContext(Dispatchers.IO) {
+                            prepareCatalog()
+                            val id = library.add(uri, grantFlags) { written ->
+                                actualWritten = written
+                                publishImportProgress(written)
+                            }
+                            if (initialMarked || initialTags.isNotEmpty()) {
+                                runCatching { library.updateLabels(id, marked = if (initialMarked) true else null, tags = initialTags.takeIf { it.isNotEmpty() }) }
+                            }
+                            if (validLink != null) runCatching { library.setLink(id, validLink) }
+                            runCatching { library.authorizedRemoval(id) }.getOrNull()
+                                ?.takeIf { it.access == SourceAccess.Document }
+                        }
+                        authorized?.let { movable += it.media.id }
+                        imported++
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        // Keep importing the other selections if one URI is unreadable.
+                    }
+                    completedBytes += maxOf(expectedFileBytes, actualWritten)
+                    publishImportProgress(0L, force = true)
                 }
-            }
-            val failed = uris.size - imported
-            mutableState.update {
-                val message = when {
-                    failed == 0 -> "已添加 $imported 项"
-                    imported == 0 -> "添加失败，请检查媒体读取权限和可用空间"
-                    else -> "已添加 $imported 项，$failed 项添加失败"
+                val failed = uris.size - imported
+                mutableState.update {
+                    val message = when {
+                        failed == 0 -> "已添加 $imported 项"
+                        imported == 0 -> "添加失败，请检查媒体读取权限和可用空间"
+                        else -> "已添加 $imported 项，$failed 项添加失败"
+                    }
+                    it.copy(busy = null, progress = null, transfer = null, message = message, batchMoveIds = movable)
                 }
-                it.copy(busy = null, progress = null, message = message, batchMoveIds = movable)
+                refresh()
+            } catch (error: CancellationException) {
+                val msg = if (imported > 0) "已停止导入（已完成 $imported 项）" else "已取消导入"
+                mutableState.update { it.copy(busy = null, progress = null, transfer = null, message = msg, batchMoveIds = movable) }
+                if (imported > 0) refresh()
+                throw error
             }
-            refresh()
         }
     }
 
@@ -495,29 +568,67 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         writeJob = viewModelScope.launch {
             val usedNames = HashSet<String>()
             var exported = 0
-            vaultEntries.forEachIndexed { index, entry ->
-                mutableState.update {
-                    it.copy(
-                        busy = "正在导出 ${index + 1} / ${vaultEntries.size}",
-                        progress = index / vaultEntries.size.toFloat(),
-                    )
+            val totalBytes = vaultEntries.sumOf { it.bytes.coerceAtLeast(0L) }
+            var completedBytes = 0L
+            var lastEmitAt = 0L
+            try {
+                vaultEntries.forEachIndexed { index, entry ->
+                    val title = if (vaultEntries.size == 1) "正在导出媒体" else "正在导出 ${index + 1} / ${vaultEntries.size}"
+
+                    fun publishExportProgress(fileDone: Long, force: Boolean = false) {
+                        val now = SystemClock.uptimeMillis()
+                        if (!force && now - lastEmitAt < 32L) return
+                        lastEmitAt = now
+                        val totalDone = completedBytes + fileDone.coerceAtLeast(0L)
+                        val fraction = if (totalBytes > 0L) {
+                            (totalDone.toFloat() / totalBytes.coerceAtLeast(totalDone)).coerceIn(0f, 1f)
+                        } else {
+                            ((index + 1f) / vaultEntries.size).coerceIn(0f, 1f)
+                        }
+                        mutableState.update {
+                            it.copy(
+                                busy = title,
+                                progress = fraction,
+                                transfer = TransferProgress(
+                                    kind = TransferKind.Export,
+                                    title = title,
+                                    fileName = entry.name,
+                                    sizeLabel = formatBytePair(totalDone, totalBytes),
+                                    fraction = fraction,
+                                    cancellable = true,
+                                ),
+                            )
+                        }
+                    }
+
+                    publishExportProgress(0L, force = true)
+                    try {
+                        withContext(Dispatchers.IO) {
+                            library.exportToDirectory(entry, treeUri, usedNames) { written ->
+                                publishExportProgress(written)
+                            }
+                        }
+                        exported++
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        // Continue exporting remaining items.
+                    }
+                    completedBytes += entry.bytes.coerceAtLeast(0L)
+                    publishExportProgress(0L, force = true)
                 }
-                try {
-                    withContext(Dispatchers.IO) { library.exportToDirectory(entry, treeUri, usedNames) }
-                    exported++
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Exception) {
-                    // Continue exporting remaining items.
+                val failed = vaultEntries.size - exported
+                val msg = when {
+                    failed == 0 -> "已导出 $exported 项到所选文件夹"
+                    exported == 0 -> "导出失败，请检查所选文件夹的写入权限和空间"
+                    else -> "已导出 $exported 项，$failed 项未完成"
                 }
+                mutableState.update { it.copy(busy = null, progress = null, transfer = null, message = msg) }
+            } catch (error: CancellationException) {
+                val msg = if (exported > 0) "已停止导出（已导出 $exported 项）" else "已取消导出"
+                mutableState.update { it.copy(busy = null, progress = null, transfer = null, message = msg) }
+                throw error
             }
-            val failed = vaultEntries.size - exported
-            val msg = when {
-                failed == 0 -> "已导出 $exported 项到所选文件夹"
-                exported == 0 -> "导出失败，请检查所选文件夹的写入权限和空间"
-                else -> "已导出 $exported 项，$failed 项未完成"
-            }
-            mutableState.update { it.copy(busy = null, progress = null, message = msg) }
         }
     }
 
@@ -948,6 +1059,7 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     fun lockNow() {
         mutableIncoming.value = null
         VaultShareProvider.revokeAll()
+        library.clearMemoryPictures()
         // Files opened from the device are not private; only vault playback stops with the lock.
         if (music.state.value.hasVault) music.stop()
         open(null)
@@ -1067,6 +1179,7 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         if (privacy.autoLock && !locked.value) {
             mutableIncoming.value = null
             VaultShareProvider.revokeAll()
+            library.clearMemoryPictures()
             open(null)
             privacy.lock()
         }
@@ -1385,16 +1498,50 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     fun export(entry: MediaEntry, uri: Uri) {
         if (writeJob?.isActive == true) return
         writeJob = viewModelScope.launch {
-            mutableState.update { it.copy(busy = "正在导出原件") }
-            val message = try {
-                withContext(Dispatchers.IO) { library.export(entry, uri) }
-                "已导出原件"
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
-                "无法完成导出，请检查选定位置的访问权限和可用空间"
+            val totalBytes = entry.bytes.coerceAtLeast(0L)
+            var lastEmitAt = 0L
+
+            fun publishProgress(done: Long, force: Boolean = false) {
+                val now = SystemClock.uptimeMillis()
+                if (!force && now - lastEmitAt < 32L) return
+                lastEmitAt = now
+                val fraction = if (totalBytes > 0L) {
+                    (done.toFloat() / totalBytes.coerceAtLeast(done)).coerceIn(0f, 1f)
+                } else null
+                mutableState.update {
+                    it.copy(
+                        busy = "正在导出原件",
+                        progress = fraction,
+                        transfer = TransferProgress(
+                            kind = TransferKind.Export,
+                            title = "正在导出原件",
+                            fileName = entry.name,
+                            sizeLabel = formatBytePair(done, totalBytes),
+                            fraction = fraction,
+                            cancellable = true,
+                        ),
+                    )
+                }
             }
-            mutableState.update { it.copy(busy = null, message = message) }
+
+            publishProgress(0L, force = true)
+            try {
+                val message = try {
+                    withContext(Dispatchers.IO) {
+                        library.export(entry, uri) { written -> publishProgress(written) }
+                    }
+                    publishProgress(totalBytes, force = true)
+                    "已导出原件"
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    "无法完成导出，请检查选定位置的访问权限和可用空间"
+                }
+                mutableState.update { it.copy(busy = null, progress = null, transfer = null, message = message) }
+            } catch (error: CancellationException) {
+                mutableState.update { it.copy(busy = null, progress = null, transfer = null, message = "已取消导出") }
+                throw error
+            }
         }
     }
 
@@ -1405,36 +1552,105 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
         }
         pageJob?.cancel()
         writeJob = viewModelScope.launch {
-            mutableState.update { it.copy(busy = if (restore) "正在恢复备份" else "正在加密备份") }
-            val message = try {
-                val restored = withContext(Dispatchers.IO) {
-                    prepareCatalog()
-                    if (restore) {
-                        library.restore(uri, password)
-                    } else {
-                        library.backup(uri, password, backupSettings())
-                        null
-                    }
-                }
-                if (restored != null) {
-                    applyBackupSettings(restored.settings)
-                    if (restored.settings.isEmpty()) "已从备份恢复 ${restored.count} 项" else "已从备份恢复 ${restored.count} 项和设置"
-                } else {
-                    val now = System.currentTimeMillis()
-                    preferences.edit().putLong("last_backup_at", now).apply()
-                    mutableSettings.update { it.copy(lastBackupAt = now) }
-                    "加密备份已保存"
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
-                if (restore) "恢复失败，请检查密码、备份文件和可用空间" else "备份失败，请检查保存位置和可用空间"
-            } finally {
-                password.fill('\u0000')
+            val baseTitle = if (restore) "正在恢复备份" else "正在加密备份"
+            val kind = if (restore) TransferKind.Restore else TransferKind.Backup
+            var lastEmitAt = 0L
+            mutableState.update {
+                it.copy(
+                    busy = baseTitle,
+                    progress = null,
+                    transfer = TransferProgress(
+                        kind = kind,
+                        title = baseTitle,
+                        fileName = if (restore) "正在校验密码与解密流…" else "正在派生加密密钥…",
+                        fraction = null,
+                        cancellable = true,
+                    ),
+                )
             }
-            mutableState.update { it.copy(busy = null, message = message) }
-            if (restore) refresh()
-            refreshSettings()
+            try {
+                val message = try {
+                    val restored = withContext(Dispatchers.IO) {
+                        prepareCatalog()
+                        if (restore) {
+                            library.restore(uri, password) { idx, total, name, itemDone, itemTotal ->
+                                val now = SystemClock.uptimeMillis()
+                                if (now - lastEmitAt >= 32L || itemDone == 0L || itemDone >= itemTotal) {
+                                    lastEmitAt = now
+                                    val sub = if (itemTotal > 0L) (itemDone.toFloat() / itemTotal).coerceIn(0f, 1f) else 0f
+                                    val fraction = if (total > 0) (((idx - 1) + sub) / total).coerceIn(0f, 0.995f) else null
+                                    val title = if (total > 0) "正在恢复备份 $idx / $total" else baseTitle
+                                    mutableState.update {
+                                        it.copy(
+                                            busy = title,
+                                            progress = fraction,
+                                            transfer = TransferProgress(
+                                                kind = TransferKind.Restore,
+                                                title = title,
+                                                fileName = name,
+                                                sizeLabel = formatBytePair(itemDone, itemTotal),
+                                                fraction = fraction,
+                                                cancellable = true,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            library.backup(uri, password, backupSettings()) { idx, total, name, writtenBytes, totalBytes ->
+                                val now = SystemClock.uptimeMillis()
+                                if (now - lastEmitAt >= 32L || writtenBytes == 0L || writtenBytes >= totalBytes) {
+                                    lastEmitAt = now
+                                    val fraction = when {
+                                        totalBytes > 0L -> (writtenBytes.toFloat() / totalBytes.coerceAtLeast(writtenBytes)).coerceIn(0f, 1f)
+                                        total > 0 -> (idx.toFloat() / total).coerceIn(0f, 1f)
+                                        else -> null
+                                    }
+                                    val title = if (total > 0) "正在加密备份 $idx / $total" else baseTitle
+                                    mutableState.update {
+                                        it.copy(
+                                            busy = title,
+                                            progress = fraction,
+                                            transfer = TransferProgress(
+                                                kind = TransferKind.Backup,
+                                                title = title,
+                                                fileName = name,
+                                                sizeLabel = formatBytePair(writtenBytes, totalBytes),
+                                                fraction = fraction,
+                                                cancellable = true,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                            null
+                        }
+                    }
+                    if (restored != null) {
+                        applyBackupSettings(restored.settings)
+                        if (restored.settings.isEmpty()) "已从备份恢复 ${restored.count} 项" else "已从备份恢复 ${restored.count} 项和设置"
+                    } else {
+                        val now = System.currentTimeMillis()
+                        preferences.edit().putLong("last_backup_at", now).apply()
+                        mutableSettings.update { it.copy(lastBackupAt = now) }
+                        "加密备份已保存"
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    if (restore) "恢复失败，请检查密码、备份文件和可用空间" else "备份失败，请检查保存位置和可用空间"
+                } finally {
+                    password.fill('\u0000')
+                }
+                mutableState.update { it.copy(busy = null, progress = null, transfer = null, message = message) }
+                if (restore) refresh()
+                refreshSettings()
+            } catch (error: CancellationException) {
+                val msg = if (restore) "已取消恢复备份" else "已取消加密备份"
+                mutableState.update { it.copy(busy = null, progress = null, transfer = null, message = msg) }
+                refreshSettings()
+                throw error
+            }
         }
     }
 
@@ -1560,6 +1776,8 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     suspend fun frame(entry: MediaEntry): Bitmap? = loadBitmap { library.frame(entry) }
 
     fun cachedFrame(entry: MediaEntry): Bitmap? = library.cachedThumbnail(entry.id)
+
+    fun cachedPicture(entry: MediaEntry): Bitmap? = library.cachedPicture(entry.id)
 
     suspend fun picture(entry: MediaEntry): Bitmap? = loadBitmap { library.image(entry, 2304) }
 

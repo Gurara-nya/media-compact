@@ -371,12 +371,8 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
             frozenSection.section.items.mapNotNull { byId[it.id] }
         }
     }
-    // Open or still closing: the grid keeps the viewer's section as it was until the page is back on its tile.
-    val viewerVisibility = remember { MutableTransitionState(state.opened != null) }
-    viewerVisibility.targetState = state.opened != null
-    val viewerActive = viewerVisibility.currentState || viewerVisibility.targetState
-    val tempViewerVisibility = remember { MutableTransitionState(local.opened != null) }
-    tempViewerVisibility.targetState = state.opened == null && local.opened != null
+    val viewerActive = state.opened != null
+    val tileRegistry = remember { TileRegistry() }
     // The label sheet belongs to the item it was opened for; moving on in the viewer closes it for good.
     val previousOpenedId = remember { arrayOf<String?>(null) }
     LaunchedEffect(state.opened?.id) {
@@ -450,6 +446,7 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                         playingId = track?.id,
                         playing = music.playing,
                         miniPlayer = track != null,
+                        registry = tileRegistry,
                     )
                     // The mini player belongs to the gallery: pushed pages simply cover it.
                     val railGallery = LocalWindowMetrics.current.useNavigationRail
@@ -614,60 +611,52 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                     }
                 }
 
-                AnimatedVisibility(
-                    visibleState = viewerVisibility,
-                    enter = EnterTransition.None,
-                    exit = ExitTransition.None,
-                    label = "viewer",
-                ) {
-                    MediaViewer(
-                        visibility = this,
-                        opened = state.opened,
-                        items = viewerItems,
-                        section = state.openedSection,
-                        canLoadMore = state.items.size < state.count,
-                        busy = state.busy != null,
-                        model = model,
-                        onOpen = { model.open(it) },
-                        onClose = { model.open(null) },
-                        onMove = { model.prepareSourceRemoval(it.id) },
-                        onRemove = { pendingDelete = listOf(it) },
-                        onExport = { entry ->
-                            if (model.state.value.busy == null) {
-                                model.beginExternal()
-                                exportPicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                                    // Not the user leaving: a playing video must not shrink into a floating window.
-                                    addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)
-                                    addCategory(Intent.CATEGORY_OPENABLE)
-                                    type = entry.mime
-                                    putExtra(Intent.EXTRA_TITLE, entry.name)
-                                })
-                            }
-                        },
-                        onEditTags = { tagsFor = it.id },
-                        onRename = { renameFor = it.id },
-                        onShare = { shareEntries(listOf(it)) },
-                        onOpenLink = ::openLink,
-                        onPlayAsAudio = { entry, positionMs, speed ->
-                            model.open(null)
-                            model.music.play(listOf(entry), 0)
-                            model.music.setSpeed(speed)
-                            model.music.seekTo(positionMs)
-                        },
-                    )
+                if (state.opened != null) {
+                    key(state.viewerSession) {
+                        MediaViewer(
+                            opened = state.opened,
+                            items = viewerItems,
+                            registry = tileRegistry,
+                            section = state.openedSection,
+                            canLoadMore = state.items.size < state.count,
+                            busy = state.busy != null,
+                            model = model,
+                            onOpen = { model.open(it) },
+                            onClose = { model.open(null) },
+                            onMove = { model.prepareSourceRemoval(it.id) },
+                            onRemove = { pendingDelete = listOf(it) },
+                            onExport = { entry ->
+                                if (model.state.value.busy == null) {
+                                    model.beginExternal()
+                                    exportPicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                        // Not the user leaving: a playing video must not shrink into a floating window.
+                                        addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)
+                                        addCategory(Intent.CATEGORY_OPENABLE)
+                                        type = entry.mime
+                                        putExtra(Intent.EXTRA_TITLE, entry.name)
+                                    })
+                                }
+                            },
+                            onEditTags = { tagsFor = it.id },
+                            onRename = { renameFor = it.id },
+                            onShare = { shareEntries(listOf(it)) },
+                            onOpenLink = ::openLink,
+                            onPlayAsAudio = { entry, positionMs, speed ->
+                                model.open(null)
+                                model.music.play(listOf(entry), 0)
+                                model.music.setSpeed(speed)
+                                model.music.seekTo(positionMs)
+                            },
+                        )
+                    }
                 }
 
-                AnimatedVisibility(
-                    visibleState = tempViewerVisibility,
-                    enter = EnterTransition.None,
-                    exit = ExitTransition.None,
-                    label = "tempViewer",
-                ) {
+                if (state.opened == null && local.opened != null) {
                     val localVisuals = remember(local.items) { local.items.filterNot { it.audio } }
                     MediaViewer(
-                        visibility = this,
                         opened = local.opened,
                         items = localVisuals,
+                        registry = null,
                         section = null,
                         canLoadMore = false,
                         busy = false,
@@ -718,6 +707,8 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                 BusyPill(
                     busy = state.busy,
                     progress = state.progress,
+                    transfer = state.transfer,
+                    onCancel = model::cancelTransfer,
                     modifier = Modifier.align(if (busyOnTop) Alignment.TopCenter else Alignment.BottomCenter)
                         .windowInsetsPadding(WindowInsets.safeDrawing)
                         .padding(top = if (busyOnTop) 64.dp else 0.dp, bottom = if (busyOnTop) 0.dp else 20.dp + miniLift),

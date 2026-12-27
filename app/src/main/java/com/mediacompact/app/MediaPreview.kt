@@ -124,7 +124,9 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -133,6 +135,8 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.center
 import androidx.compose.ui.unit.dp
@@ -163,27 +167,18 @@ import kotlin.math.roundToInt
 
 private const val MaxZoom = 5f
 
-internal fun sharedKey(id: String) = "media-$id"
-
-/** One spring for the tile-to-viewer morph in both directions: quick, with a whisper of overshoot. */
-@OptIn(ExperimentalSharedTransitionApi::class)
-internal val MediaBoundsTransform = BoundsTransform { _, _ ->
-    spring(dampingRatio = 0.86f, stiffness = 340f, visibilityThreshold = Rect.VisibilityThreshold)
-}
-
 /**
- * Full-screen viewer that grows out of the tapped tile. Pages swipe sideways, images zoom with pinch or
- * double tap, a downward drag or the back gesture shrinks the page and returns it to its tile.
+ * Full-screen viewer driven by a single continuous [Animatable] hero morph directly from/to [TileRegistry] bounds.
+ * Eliminates dual-node SharedTransitionLayout overlay swaps so opening, closing, and horizontal paging never flicker.
  */
-@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
-internal fun SharedTransitionScope.MediaViewer(
-    visibility: AnimatedVisibilityScope,
+internal fun MediaViewer(
     opened: MediaEntry?,
     items: List<MediaEntry>,
     canLoadMore: Boolean,
     busy: Boolean,
     model: LibraryViewModel,
+    registry: TileRegistry? = null,
     section: String? = null,
     onOpen: (MediaEntry) -> Unit,
     onClose: () -> Unit,
@@ -199,13 +194,19 @@ internal fun SharedTransitionScope.MediaViewer(
     val last = remember { arrayOfNulls<MediaEntry>(1) }
     if (opened != null) last[0] = opened
     val current = opened ?: last[0] ?: return
-    val transition = visibility.transition
-    val closing = transition.targetState != EnterExitState.Visible
-    val entered = !closing && transition.currentState == EnterExitState.Visible
+    val morph = remember { Animatable(0f) }
+    var closing by remember { mutableStateOf(false) }
+    var settledOpen by remember { mutableStateOf(false) }
+    val entered = !closing && settledOpen
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
     val useSideInspector = LocalWindowMetrics.current.useViewerSideInspector
+
+    LaunchedEffect(Unit) {
+        morph.animateTo(1f, spring(dampingRatio = 0.90f, stiffness = 420f))
+        if (!closing) settledOpen = true
+    }
 
     // Pages are the gallery's pictures and videos (audio opens the music player instead). When the open item is
     // deleted or filtered away, the pager keeps its position and the neighbour slides into place.
@@ -230,13 +231,27 @@ internal fun SharedTransitionScope.MediaViewer(
     val closeAction = rememberUpdatedState(onClose)
     val shown = pages.getOrNull(pager.currentPage) ?: current
 
+    fun requestClose() {
+        if (closing) return
+        closing = true
+        detailsFor = null
+        slideshowSec = 0
+        scope.launch {
+            morph.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(dampingRatio = 0.98f, stiffness = 480f, visibilityThreshold = 0.002f),
+            )
+            closeAction.value()
+        }
+    }
+
     // The settled page is the opened entry; list changes (deletes, unmarking under a filter) move to a neighbour.
     LaunchedEffect(pager) {
         snapshotFlow {
             val list = pagesState.value
             if (list.isEmpty()) null else list[pager.settledPage.coerceIn(0, list.lastIndex)]
         }.collect { entry ->
-            if (transition.targetState != EnterExitState.Visible) return@collect
+            if (closing) return@collect
             when {
                 entry == null -> closeAction.value()
                 entry.id != openedState.value?.id -> openAction.value(entry)
@@ -246,7 +261,9 @@ internal fun SharedTransitionScope.MediaViewer(
     LaunchedEffect(opened?.id) {
         val id = opened?.id ?: return@LaunchedEffect
         val index = pagesState.value.indexOfFirst { it.id == id }
-        if (index >= 0 && index != pager.currentPage && !pager.isScrollInProgress) pager.scrollToPage(index)
+        if (index >= 0 && index != pager.currentPage && index != pager.settledPage && index != pager.targetPage && !pager.isScrollInProgress) {
+            pager.scrollToPage(index)
+        }
     }
     LaunchedEffect(pager.currentPage, pages.size, canLoadMore) {
         if (canLoadMore && pager.currentPage >= pages.size - 4) model.loadMore()
@@ -254,13 +271,6 @@ internal fun SharedTransitionScope.MediaViewer(
     LaunchedEffect(pager.settledPage) {
         val id = pagesState.value.getOrNull(pager.settledPage)?.id
         zooms.forEach { (key, zoom) -> if (key != id) zoom.snapToIdentity() }
-    }
-    LaunchedEffect(closing) {
-        if (!closing) {
-            dismiss.snapBack()
-            back = 0f
-            backDragging = false
-        }
     }
 
     val zoomed by remember(shown.id) { derivedStateOf { zoomOf(shown.id).zoomed } }
@@ -272,7 +282,7 @@ internal fun SharedTransitionScope.MediaViewer(
                 back = event.progress
             }
             backDragging = false
-            closeAction.value()
+            requestClose()
         } catch (error: CancellationException) {
             backDragging = false
             back = 0f
@@ -280,6 +290,7 @@ internal fun SharedTransitionScope.MediaViewer(
         }
     }
     BackHandler(enabled = !closing && zoomed) { zoomOf(shown.id).reset(scope) }
+    BackHandler(enabled = closing) { }
 
     val backAnimated = animateFloatAsState(back, if (backDragging) snap() else spring(stiffness = 500f), label = "viewerBack")
     val backShift = with(density) { 28.dp.toPx() }
@@ -290,7 +301,7 @@ internal fun SharedTransitionScope.MediaViewer(
         }
     }
     val pageScale: () -> Float = remember { { dismiss.scale * (1f - 0.12f * backAnimated.value) } }
-    val playerActive = playingId == shown.id && entered
+    val playerActive = playingId == shown.id && settledOpen && !closing
     LaunchedEffect(playerActive, closing) {
         if ((playerActive || closing) && slideshowSec > 0) slideshowSec = 0
     }
@@ -302,11 +313,12 @@ internal fun SharedTransitionScope.MediaViewer(
         }
     }
     // The backdrop fade drives the system bars too, so their colours flip when the screen is half dark, not before.
-    val shade = transition.animateFloat(
-        transitionSpec = { tween(if (targetState == EnterExitState.Visible) 260 else 320, easing = Motion.Standard) },
-        label = "viewerShade",
-    ) { if (it == EnterExitState.Visible) 1f else 0f }
-    val darkBars by remember { derivedStateOf { shade.value > 0.5f && dismiss.fraction < 0.6f } }
+    val backdropAlpha by remember {
+        derivedStateOf {
+            (morph.value * (1f - dismiss.fraction) * (1f - 0.4f * backAnimated.value)).coerceIn(0f, 1f)
+        }
+    }
+    val darkBars by remember { derivedStateOf { backdropAlpha > 0.5f } }
     ViewerSystemBars(dark = darkBars, hidden = !closing && !chrome && !playerActive)
 
     fun mark(entry: MediaEntry) {
@@ -329,7 +341,7 @@ internal fun SharedTransitionScope.MediaViewer(
     ) {
         Box(
             Modifier.fillMaxSize()
-                .graphicsLayer { alpha = shade.value * (1f - dismiss.fraction) * (1f - 0.4f * backAnimated.value) }
+                .graphicsLayer { alpha = backdropAlpha }
                 .background(Color.Black),
         )
         Row(Modifier.fillMaxSize()) {
@@ -339,11 +351,13 @@ internal fun SharedTransitionScope.MediaViewer(
                     modifier = Modifier.fillMaxSize(),
                     beyondViewportPageCount = 1,
                     pageSpacing = 16.dp,
-                    userScrollEnabled = !closing && !playerActive && !dismiss.dragging,
+                    userScrollEnabled = !closing && settledOpen && !playerActive && !dismiss.dragging,
                     key = { index -> pagesState.value.getOrNull(index)?.id ?: index },
                 ) { index ->
                     val entry = pagesState.value.getOrNull(index) ?: return@HorizontalPager
-                    val playing = entry.video && playingId == entry.id && entered
+                    val isHero = entry.id == shown.id
+                    val nearCurrent = abs(index - pager.currentPage) <= 1
+                    val videoMounted = entry.video && playingId == entry.id && settledOpen && isHero
                     Box(
                         Modifier.fillMaxSize().graphicsLayer {
                             // Neighbours sink back and dim as they slide, so paging has depth rather than a flat slide.
@@ -354,23 +368,28 @@ internal fun SharedTransitionScope.MediaViewer(
                             alpha = 1f - 0.35f * distance
                         },
                     ) {
+                        val keyInGrid = tileKey(section, entry.id)
                         ViewerPage(
                             entry = entry,
                             model = model,
-                            visibility = visibility,
-                            shared = entry.id == current.id,
-                            sharedKey = sharedKey(tileKey(section, entry.id)),
-                            entered = entered,
+                            isHero = isHero,
+                            nearCurrent = nearCurrent,
+                            settledOpen = settledOpen,
+                            closing = closing,
+                            morphProgress = { if (isHero) morph.value else 1f },
+                            tileBounds = { if (isHero) registry?.visualBoundsOf(keyInGrid) else null },
+                            tileCorner = { registry?.cornerOf(keyInGrid) ?: 14.dp },
                             zoom = zoomOf(entry.id),
                             rotationDegrees = rotations[entry.id] ?: 0,
                             dismiss = dismiss,
+                            backProgress = { backAnimated.value },
                             offset = pageOffset,
                             scale = pageScale,
-                            gestures = !closing && !playing,
-                            playing = playing,
+                            gestures = !closing && !videoMounted,
+                            videoMounted = videoMounted,
                             onTap = { chrome = !chrome },
                             onDetails = { toggleDetails(entry) },
-                            onDismissed = { closeAction.value() },
+                            onDismissed = ::requestClose,
                             onThreshold = { haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate) },
                             onPlay = {
                                 playingId = entry.id
@@ -386,11 +405,12 @@ internal fun SharedTransitionScope.MediaViewer(
                                     model = model,
                                     previous = previous,
                                     next = next,
+                                    closing = closing,
                                     onOpen = { target ->
                                         playingId = target.id
                                         openAction.value(target)
                                     },
-                                    onClose = { closeAction.value() },
+                                    onClose = ::requestClose,
                                     onMove = { onMove(entry) },
                                     onRemove = { onRemove(entry) },
                                     onExport = { onExport(entry) },
@@ -406,14 +426,15 @@ internal fun SharedTransitionScope.MediaViewer(
                 }
 
                 val showChrome = chrome && !playerActive && !dismiss.dragging && !closing
-                val chromeEntrance = with(visibility) {
-                    Modifier.animateEnterExit(enter = fadeIn(tween(240, delayMillis = 140)), exit = fadeOut(tween(90)))
-                }.graphicsLayer { alpha = (1f - backAnimated.value * 3f).coerceIn(0f, 1f) }
+                val chromeEntrance = Modifier.graphicsLayer {
+                    val morphFade = ((morph.value - 0.52f) / 0.48f).coerceIn(0f, 1f)
+                    alpha = morphFade * (1f - backAnimated.value * 3f).coerceIn(0f, 1f)
+                }
                 androidx.compose.animation.AnimatedVisibility(
                     visible = showChrome,
                     modifier = Modifier.align(Alignment.TopCenter).then(chromeEntrance),
                     enter = fadeIn(tween(200)) + slideInVertically(tween(280, easing = Motion.EmphasizedDecelerate)) { -it / 3 },
-                    exit = fadeOut(tween(160)) + slideOutVertically(tween(220, easing = Motion.EmphasizedAccelerate)) { -it / 3 },
+                    exit = fadeOut(tween(140)) + slideOutVertically(tween(200, easing = Motion.EmphasizedAccelerate)) { -it / 3 },
                     label = "viewerTop",
                 ) {
                     ViewerTopBar(
@@ -431,7 +452,7 @@ internal fun SharedTransitionScope.MediaViewer(
                                 rotations[shown.id] = ((rotations[shown.id] ?: 0) + 90) % 360
                             }
                         } else null,
-                        onBack = { closeAction.value() },
+                        onBack = ::requestClose,
                         onMark = { mark(shown) },
                         onEditTags = { onEditTags(shown) },
                         onRename = onRename?.let { action -> { action(shown) } },
@@ -527,22 +548,25 @@ private sealed interface FullImage {
     data class Ready(val bitmap: Bitmap) : FullImage
 }
 
-@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
-private fun SharedTransitionScope.ViewerPage(
+private fun ViewerPage(
     entry: MediaEntry,
     model: LibraryViewModel,
-    visibility: AnimatedVisibilityScope,
-    shared: Boolean,
-    sharedKey: String,
-    entered: Boolean,
+    isHero: Boolean,
+    nearCurrent: Boolean,
+    settledOpen: Boolean,
+    closing: Boolean,
+    morphProgress: () -> Float,
+    tileBounds: () -> Rect?,
+    tileCorner: () -> Dp,
     zoom: ZoomState,
     rotationDegrees: Int,
     dismiss: DismissState,
+    backProgress: () -> Float,
     offset: () -> Offset,
     scale: () -> Float,
     gestures: Boolean,
-    playing: Boolean,
+    videoMounted: Boolean,
     onTap: () -> Unit,
     onDetails: () -> Unit,
     onDismissed: () -> Unit,
@@ -551,31 +575,76 @@ private fun SharedTransitionScope.ViewerPage(
     player: (@Composable (poster: @Composable () -> Unit) -> Unit)?,
 ) {
     val scope = rememberCoroutineScope()
-    // The item's own picture: a video with covers still shows its own frame here, in the video's shape.
-    val thumbnail by produceState(remember(entry.id) { model.cachedFrame(entry) }, entry.id) {
-        if (value == null) value = model.frame(entry)
+    val initialThumb = remember(entry.id) { model.cachedFrame(entry) ?: model.cachedThumbnail(entry) }
+    val thumbnail by produceState(initialThumb, entry.id) {
+        if (value == null) value = model.frame(entry) ?: model.thumbnail(entry)
     }
-    // Decode the full picture only for the settled page once the opening morph is done; neighbours keep the thumbnail.
-    val wantFull = shared && entered && !entry.video
-    val full by produceState<FullImage>(FullImage.None, entry.id, wantFull) {
-        value = if (!wantFull) FullImage.None else model.picture(entry)?.let { FullImage.Ready(it) } ?: FullImage.Failed
+    // For stacked videos, pre-warm and retain the cover bitmap so open/close crossfades seamlessly with the grid tile.
+    val coverBitmap by produceState(
+        remember(entry.id, entry.cover) { if (entry.cover != null) model.cachedThumbnail(entry) else null },
+        entry.id,
+        entry.cover,
+    ) {
+        if (entry.cover != null && value == null) value = model.thumbnail(entry)
     }
+
+    // Pre-decode full-resolution images for both the active page and immediate neighbours, and NEVER discard
+    // an already-decoded bitmap when closing starts so close transitions stay 100% crisp and flicker-free.
+    val cachedSharp = remember(entry.id) { if (!entry.video) model.cachedPicture(entry) else null }
+    var full by remember(entry.id) {
+        mutableStateOf<FullImage>(cachedSharp?.let { FullImage.Ready(it) } ?: FullImage.None)
+    }
+    val wantFull = !entry.video && nearCurrent && (settledOpen || cachedSharp != null)
+    LaunchedEffect(entry.id, wantFull) {
+        if (wantFull && full is FullImage.None) {
+            full = model.picture(entry)?.let { FullImage.Ready(it) } ?: FullImage.Failed
+        }
+    }
+
     val sharp = (full as? FullImage.Ready)?.bitmap
-    val reference = sharp ?: thumbnail
-    val ratio = reference?.let { it.width.toFloat() / it.height.coerceAtLeast(1) }?.takeIf { it.isFinite() && it > 0f } ?: 1f
+    val sharpAlpha = remember(entry.id) { Animatable(if (cachedSharp != null) 1f else 0f) }
+    LaunchedEffect(sharp != null) {
+        if (sharp != null && sharpAlpha.value < 1f) {
+            sharpAlpha.animateTo(1f, tween(110))
+        }
+    }
+
+    // Lock the aspect ratio from the first available bitmap so sub-pixel rounding between 480px and 2304px never shifts layout.
+    var lockedRatio by remember(entry.id) {
+        val ref = initialThumb ?: cachedSharp
+        mutableFloatStateOf(ref?.let { it.width.toFloat() / it.height.coerceAtLeast(1) }?.takeIf { it.isFinite() && it > 0f } ?: 0f)
+    }
+    val liveRef = thumbnail ?: sharp
+    if (lockedRatio <= 0f && liveRef != null) {
+        val computed = liveRef.width.toFloat() / liveRef.height.coerceAtLeast(1)
+        if (computed.isFinite() && computed > 0f) lockedRatio = computed
+    }
+    val ratio = if (lockedRatio > 0f) lockedRatio else 1f
+
     val thumbImage = remember(thumbnail) { thumbnail?.asImageBitmap() }
     val sharpImage = remember(sharp) { sharp?.asImageBitmap() }
-    val corner by visibility.transition.animateDp(
-        transitionSpec = { spring(stiffness = 320f) }, label = "pageCorner",
-    ) { if (it == EnterExitState.Visible) 0.dp else 12.dp }
+    val coverImage = remember(coverBitmap) { coverBitmap?.asImageBitmap() }
     val animatedRotation by animateFloatAsState(
         rotationDegrees.toFloat(),
         spring(dampingRatio = 0.78f, stiffness = 420f),
         label = "viewerPageRotation",
     )
 
+    var stageOrigin by remember { mutableStateOf(Offset.Zero) }
+    val p = morphProgress().coerceIn(0f, 1.05f)
+    val clampedP = p.coerceIn(0f, 1f)
+    val dragFraction = maxOf(dismiss.fraction, backProgress())
+    val settledCorner = (16f * dragFraction).dp
+    val liveCorner = if (clampedP >= 0.999f) {
+        settledCorner
+    } else {
+        lerpFloat(tileCorner().value, settledCorner.value, clampedP).coerceAtLeast(0f).dp
+    }
+    val missingTileFade = if (clampedP < 0.999f && tileBounds() == null) clampedP else 1f
+
     Box(
         Modifier.fillMaxSize()
+            .onPlaced { stageOrigin = it.positionInRoot() }
             .onSizeChanged { size ->
                 zoom.viewport = size.toSize()
                 dismiss.height = size.height.toFloat()
@@ -587,60 +656,93 @@ private fun SharedTransitionScope.ViewerPage(
                     Modifier
                 },
             ),
-        contentAlignment = Alignment.Center,
     ) {
         Box(
             Modifier
-                .then(
-                    if (shared) {
-                        Modifier.pageTransform(offset, scale)
-                            .sharedElement(rememberSharedContentState(sharedKey), visibility, boundsTransform = MediaBoundsTransform)
-                    } else {
-                        Modifier
-                    },
+                .heroMediaLayout(
+                    ratio = ratio,
+                    isHero = isHero,
+                    morphProgress = morphProgress,
+                    stageOrigin = { stageOrigin },
+                    tileBounds = tileBounds,
+                    offset = offset,
+                    scale = scale,
+                    onFittedSize = { zoom.content = it },
                 )
-                .aspectRatio(ratio)
-                .onSizeChanged { zoom.content = it.toSize() }
                 .graphicsLayer {
-                    scaleX = zoom.scale
-                    scaleY = zoom.scale
-                    translationX = zoom.offset.x
-                    translationY = zoom.offset.y
-                    rotationZ = animatedRotation
+                    val zoomBlend = clampedP
+                    scaleX = 1f + (zoom.scale - 1f) * zoomBlend
+                    scaleY = 1f + (zoom.scale - 1f) * zoomBlend
+                    translationX = zoom.offset.x * zoomBlend
+                    translationY = zoom.offset.y * zoomBlend
+                    rotationZ = animatedRotation * zoomBlend
+                    alpha = missingTileFade
                 }
-                .clip(SquircleShape(corner)),
+                .clip(SquircleShape(liveCorner)),
         ) {
-            if (thumbImage != null) Image(thumbImage, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            if (sharpImage != null) Image(sharpImage, entry.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            if (thumbImage == null && sharpImage == null) {
+            val hideThumb = sharpImage != null && sharpAlpha.value >= 0.999f
+            if (thumbImage != null && !hideThumb) {
+                Image(thumbImage, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            }
+            if (sharpImage != null) {
+                Image(
+                    sharpImage,
+                    entry.name,
+                    Modifier.fillMaxSize().graphicsLayer { alpha = sharpAlpha.value },
+                    contentScale = ContentScale.Crop,
+                )
+            }
+            if (coverImage != null && entry.video && clampedP < 0.98f) {
+                val coverAlpha = (1f - (clampedP * 1.45f)).coerceIn(0f, 1f)
+                if (coverAlpha > 0.005f) {
+                    Image(
+                        coverImage,
+                        null,
+                        Modifier.fillMaxSize().graphicsLayer { alpha = coverAlpha },
+                        contentScale = ContentScale.Crop,
+                    )
+                }
+            }
+            if (thumbImage == null && sharpImage == null && coverImage == null) {
                 Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = 0.06f)), contentAlignment = Alignment.Center) {
                     Mark(if (entry.video) Glyph.Video else Glyph.Image, Color.White.copy(alpha = 0.5f), 40.dp)
                 }
             }
         }
-        if (entry.video && !playing) {
-            PlayButton(
-                onClick = onPlay,
-                modifier = with(visibility) {
-                    Modifier.animateEnterExit(
-                        enter = fadeIn(tween(200, delayMillis = 180)) + scaleIn(spring(dampingRatio = 0.6f, stiffness = 500f), initialScale = 0.6f),
-                        exit = fadeOut(tween(100)),
-                    )
-                },
-            )
+        if (entry.video && !videoMounted && !closing) {
+            val playAlpha = ((clampedP - 0.65f) / 0.35f).coerceIn(0f, 1f)
+            if (playAlpha > 0.01f) {
+                PlayButton(
+                    onClick = onPlay,
+                    modifier = Modifier.align(Alignment.Center).graphicsLayer {
+                        alpha = playAlpha
+                        val s = 0.72f + 0.28f * playAlpha
+                        scaleX = s
+                        scaleY = s
+                    },
+                )
+            }
         }
-        if (playing && player != null) {
-            Box(Modifier.then(if (shared) Modifier.pageTransform(offset, scale) else Modifier).fillMaxSize()) {
-                player {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Box(Modifier.aspectRatio(ratio)) {
-                            if (thumbImage != null) Image(thumbImage, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        if (videoMounted && player != null) {
+            val videoAlpha = if (closing) ((clampedP - 0.35f) / 0.65f).coerceIn(0f, 1f) else 1f
+            if (videoAlpha > 0.01f) {
+                Box(
+                    Modifier
+                        .then(if (isHero) Modifier.pageTransform(offset, scale) else Modifier)
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = videoAlpha },
+                ) {
+                    player {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Box(Modifier.aspectRatio(ratio)) {
+                                if (thumbImage != null) Image(thumbImage, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            }
                         }
                     }
                 }
             }
         }
-        if (full is FullImage.Failed) {
+        if (full is FullImage.Failed && !closing) {
             Text(
                 "无法预览这张图片",
                 Modifier.align(Alignment.BottomCenter).padding(bottom = 140.dp)
@@ -650,6 +752,69 @@ private fun SharedTransitionScope.ViewerPage(
                 style = MaterialTheme.typography.labelLarge,
             )
         }
+    }
+}
+
+/**
+ * Direct single-node hero layout interpolating smoothly between the grid tile's exact [Rect] (at `morph = 0`)
+ * and the aspect-fitted viewer stage [Rect] (at `morph = 1`), with drag-to-dismiss offset & scale baked in.
+ */
+private fun Modifier.heroMediaLayout(
+    ratio: Float,
+    isHero: Boolean,
+    morphProgress: () -> Float,
+    stageOrigin: () -> Offset,
+    tileBounds: () -> Rect?,
+    offset: () -> Offset,
+    scale: () -> Float,
+    onFittedSize: (Size) -> Unit,
+): Modifier = layout { measurable, constraints ->
+    val stageW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+    val stageH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+    val safeRatio = if (ratio.isFinite() && ratio > 0f) ratio else 1f
+    val fitW: Float
+    val fitH: Float
+    if (stageW / stageH > safeRatio) {
+        fitH = stageH
+        fitW = stageH * safeRatio
+    } else {
+        fitW = stageW
+        fitH = stageW / safeRatio
+    }
+    onFittedSize(Size(fitW, fitH))
+
+    val s = if (isHero) scale().coerceIn(0.2f, 1f) else 1f
+    val shift = if (isHero) offset() else Offset.Zero
+    val endW = fitW * s
+    val endH = fitH * s
+    val endLeft = (stageW - endW) / 2f + shift.x
+    val endTop = (stageH - endH) / 2f + shift.y
+    val endRect = Rect(endLeft, endTop, endLeft + endW, endTop + endH)
+
+    val p = if (isHero) morphProgress() else 1f
+    val targetRect = if (p >= 0.999f) {
+        endRect
+    } else {
+        val tile = tileBounds()
+        if (tile != null) {
+            val origin = stageOrigin()
+            val startRect = tile.translate(-origin.x, -origin.y)
+            lerp(startRect, endRect, p)
+        } else {
+            val shrink = 0.84f + 0.16f * p.coerceIn(0f, 1f)
+            val w = endW * shrink
+            val h = endH * shrink
+            val cx = endRect.center.x
+            val cy = endRect.center.y
+            Rect(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f)
+        }
+    }
+
+    val boxW = targetRect.width.roundToInt().coerceAtLeast(1)
+    val boxH = targetRect.height.roundToInt().coerceAtLeast(1)
+    val placeable = measurable.measure(Constraints.fixed(boxW, boxH))
+    layout(constraints.maxWidth, constraints.maxHeight) {
+        placeable.place(targetRect.left.roundToInt(), targetRect.top.roundToInt())
     }
 }
 

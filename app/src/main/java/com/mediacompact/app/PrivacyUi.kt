@@ -175,6 +175,7 @@ internal fun DecoyHome(
     val header = rememberTopAppBarState()
     val grid = rememberLazyGridState()
     val snackbar = remember { SnackbarHostState() }
+    val decoyRegistry = remember { TileRegistry() }
     val behavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(header)
     val blur by animateDpAsState(if (padOpen) 16.dp else 0.dp, tween(320), label = "decoyBlur")
     val depth by animateFloatAsState(if (padOpen) 0.94f else 1f, spring(dampingRatio = 0.85f, stiffness = 320f), label = "decoyDepth")
@@ -369,7 +370,7 @@ internal fun DecoyHome(
                                                 selected = false,
                                                 selecting = false,
                                                 hidden = entry.id == local.opened?.id,
-                                                registry = null,
+                                                registry = decoyRegistry,
                                                 tileKey = entry.id,
                                                 introDelay = -1,
                                                 nowPlaying = entry.id == track?.id,
@@ -424,11 +425,11 @@ internal fun DecoyHome(
                     )
                 }
 
-                AnimatedVisibility(visible = viewerOpen, enter = EnterTransition.None, exit = ExitTransition.None, label = "decoyViewer") {
+                if (viewerOpen) {
                     MediaViewer(
-                        visibility = this,
                         opened = local.opened,
                         items = local.items,
+                        registry = decoyRegistry,
                         canLoadMore = false,
                         busy = false,
                         model = model,

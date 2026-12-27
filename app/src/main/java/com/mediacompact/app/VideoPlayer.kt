@@ -6,6 +6,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.LayoutInflater
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
@@ -155,6 +156,7 @@ internal fun VideoPreview(
     model: LibraryViewModel,
     previous: MediaEntry?,
     next: MediaEntry?,
+    closing: Boolean = false,
     onOpen: (MediaEntry) -> Unit,
     onClose: () -> Unit,
     onMove: () -> Unit,
@@ -209,6 +211,7 @@ internal fun VideoPreview(
                 entry = entry,
                 model = model,
                 start = ready,
+                closing = closing,
                 options = VideoOptions(speed, muted, fill, fullScreen, endMode),
                 previous = previous,
                 next = next,
@@ -279,6 +282,7 @@ private fun VideoSession(
     entry: MediaEntry,
     model: LibraryViewModel,
     start: VideoStart,
+    closing: Boolean,
     options: VideoOptions,
     previous: MediaEntry?,
     next: MediaEntry?,
@@ -538,6 +542,16 @@ private fun VideoSession(
         player.repeatMode = if (options.endMode == VideoEndMode.LoopOne) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
     }
 
+    LaunchedEffect(closing) {
+        if (closing) {
+            fastHold = false
+            if (player.isPlaying) {
+                player.pause()
+                savePosition()
+            }
+        }
+    }
+
     LaunchedEffect(guarded) {
         muteWarning = guarded
         if (guarded) {
@@ -608,7 +622,11 @@ private fun VideoSession(
                 },
         ) {
             AndroidView(
-                factory = { viewContext -> PlayerView(viewContext).apply { useController = false; this.player = player } },
+                factory = { viewContext ->
+                    (LayoutInflater.from(viewContext).inflate(R.layout.prism_player_view, null) as PlayerView).apply {
+                        this.player = player
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
                 update = { it.resizeMode = if (options.fill) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT },
                 onRelease = { it.player = null },

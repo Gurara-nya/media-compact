@@ -163,9 +163,11 @@ private const val MinColumns = 2
 
 private enum class GridGesture { Released, Scrolled, Pinch }
 
-/** Where each visible tile sits, so the grid can hit-test long-press drags without per-tile gesture handlers. */
+/** Where each visible tile sits, so the grid can hit-test long-press drags and drive seamless hero transitions. */
 internal class TileRegistry {
     private val tiles = HashMap<String, LayoutCoordinates>()
+    private val visualTiles = HashMap<String, LayoutCoordinates>()
+    private val corners = HashMap<String, Dp>()
     private val headers = HashMap<String, LayoutCoordinates>()
     var grid: LayoutCoordinates? = null
 
@@ -173,8 +175,15 @@ internal class TileRegistry {
         tiles[key] = coordinates
     }
 
+    fun registerVisual(key: String, coordinates: LayoutCoordinates, corner: Dp) {
+        visualTiles[key] = coordinates
+        corners[key] = corner
+    }
+
     fun unregister(key: String) {
         tiles.remove(key)
+        visualTiles.remove(key)
+        corners.remove(key)
     }
 
     fun registerHeader(key: String, coordinates: LayoutCoordinates) {
@@ -187,6 +196,12 @@ internal class TileRegistry {
 
     /** Where a tile is on screen, for animations that start from it. */
     fun boundsOf(key: String): Rect? = tiles[key]?.takeIf { it.isAttached }?.boundsInRoot()
+
+    /** Exact bounds of the rendered inner media card (accounting for stack insets and selection scale). */
+    fun visualBoundsOf(key: String): Rect? = (visualTiles[key] ?: tiles[key])?.takeIf { it.isAttached }?.boundsInRoot()
+
+    /** Current squircle corner radius of [key] in the grid. */
+    fun cornerOf(key: String): Dp? = corners[key]
 
     /** Key of the tile under [position]; null over a section header, which floats above the tiles beneath it. */
     fun idAt(position: Offset): String? {
@@ -289,6 +304,7 @@ internal fun Gallery(
     playingId: String?,
     playing: Boolean,
     miniPlayer: Boolean,
+    registry: TileRegistry = remember { TileRegistry() },
 ) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
@@ -300,7 +316,6 @@ internal fun Gallery(
     val behavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(header)
     val selecting = selection.isNotEmpty()
     val keyboard = WindowInsets.ime.getBottom(density) > 0
-    val registry = remember { TileRegistry() }
     val openedId = state.opened?.id
     val scrolled by remember { derivedStateOf { grid.firstVisibleItemIndex > 0 || grid.firstVisibleItemScrollOffset > 0 } }
     var pinchScale by remember { mutableFloatStateOf(1f) }
@@ -1650,7 +1665,6 @@ internal fun MediaTile(
     )
     val radius by animateDpAsState(if (selected) corner + 10.dp else corner, Motion.smooth(), label = "tileCorner")
     val backdrop by animateColorAsState(if (selected) colors.primaryContainer else Color.Transparent, tween(200), label = "tileBackdrop")
-    val shared = LocalSharedTransition.current
     DisposableEffect(tileKey) { onDispose { registry?.unregister(tileKey) } }
     Box(
         modifier
@@ -1717,20 +1731,9 @@ internal fun MediaTile(
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
+                    alpha = if (hidden) 0f else 1f
                 }
-                .then(
-                    if (shared != null) {
-                        with(shared) {
-                            Modifier.sharedElementWithCallerManagedVisibility(
-                                rememberSharedContentState(sharedKey(tileKey)),
-                                visible = !hidden,
-                                boundsTransform = MediaBoundsTransform,
-                            )
-                        }
-                    } else {
-                        Modifier
-                    },
-                )
+                .onPlaced { registry?.registerVisual(tileKey, it, radius) }
                 .clip(SquircleShape(radius))
                 .background(colors.surfaceContainerHigh),
         ) {

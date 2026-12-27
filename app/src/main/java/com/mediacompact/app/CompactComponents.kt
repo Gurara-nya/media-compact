@@ -856,52 +856,217 @@ internal fun ConfirmDialog(
     )
 }
 
-/** Floating status pill for long-running work; the text rolls as progress updates arrive. */
+/**
+ * Floating status & determinate progress card for import, export, backup, restore, and batch maintenance.
+ * Displays a smooth physics-interpolated horizontal capsule progress bar, item counter, current file name,
+ * byte throughput counter, percentage, and optional safe cancellation button.
+ */
 @Composable
-internal fun BusyPill(busy: String?, progress: Float?, modifier: Modifier = Modifier) {
+internal fun BusyPill(
+    busy: String?,
+    progress: Float?,
+    transfer: TransferProgress? = null,
+    onCancel: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
     val colors = MaterialTheme.colorScheme
-    val remembered = remember { arrayOf(busy.orEmpty()) }
-    if (busy != null) remembered[0] = busy
-    val last = remembered[0]
+    val rememberedText = remember { arrayOf(busy.orEmpty()) }
+    val rememberedTransfer = remember { arrayOf<TransferProgress?>(null) }
+    if (busy != null) rememberedText[0] = busy
+    if (transfer != null) rememberedTransfer[0] = transfer
+    else if (busy != null && rememberedTransfer[0] != null) rememberedTransfer[0] = null
+
+    val visible = busy != null || transfer != null
+    val activeTransfer = transfer ?: rememberedTransfer[0]
+    val lastText = rememberedText[0]
+
     AnimatedVisibility(
-        visible = busy != null,
-        modifier = modifier,
-        enter = slideInVertically(spring(dampingRatio = 0.8f, stiffness = 420f)) { it * 2 } + fadeIn(),
+        visible = visible,
+        modifier = modifier.padding(horizontal = 16.dp),
+        enter = slideInVertically(spring(dampingRatio = 0.8f, stiffness = 420f)) { it * 2 } + fadeIn(tween(160)),
         exit = slideOutVertically(tween(220, easing = Motion.EmphasizedAccelerate)) { it * 2 } + fadeOut(tween(180)),
     ) {
-        Surface(
-            shape = CircleShape,
-            color = colors.inverseSurface,
-            contentColor = colors.inverseOnSurface,
-            shadowElevation = 12.dp,
-        ) {
-            Row(
-                Modifier.padding(start = 12.dp, end = 20.dp, top = 10.dp, bottom = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+        if (activeTransfer != null || progress != null) {
+            val fraction = activeTransfer?.fraction ?: progress
+            val animatedFraction by animateFloatAsState(
+                targetValue = (fraction ?: 0f).coerceIn(0f, 1f),
+                animationSpec = spring(dampingRatio = 0.94f, stiffness = 420f),
+                label = "transferBarFraction",
+            )
+            val glyph = when (activeTransfer?.kind) {
+                TransferKind.Import -> Glyph.Download
+                TransferKind.Export -> Glyph.Export
+                TransferKind.Backup -> Glyph.Lock
+                TransferKind.Restore -> Glyph.Restore
+                null -> Glyph.Storage
+            }
+            val title = activeTransfer?.title ?: lastText
+            val cardShape = SquircleShape(22.dp)
+            val infinite = rememberInfiniteTransition(label = "indeterminateSweep")
+            val sweepPhase by infinite.animateFloat(
+                initialValue = -0.35f,
+                targetValue = 1.35f,
+                animationSpec = infiniteRepeatable(tween(1150, easing = LinearEasing), RepeatMode.Restart),
+                label = "sweepX",
+            )
+
+            Surface(
+                modifier = Modifier
+                    .widthIn(min = 296.dp, max = 420.dp)
+                    .border(0.8.dp, colors.hairlineDivider, cardShape),
+                shape = cardShape,
+                color = colors.floatingContainer,
+                contentColor = colors.onSurface,
+                shadowElevation = 14.dp,
             ) {
-                val animated by animateFloatAsState(progress ?: 0f, Motion.smooth(), label = "busyProgress")
-                Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
-                    if (progress != null) {
-                        CircularProgressIndicator(
-                            progress = { animated }, modifier = Modifier.size(22.dp), color = colors.inversePrimary,
-                            strokeWidth = 3.dp, trackColor = colors.inverseOnSurface.copy(alpha = 0.18f),
-                        )
-                    } else {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(22.dp), color = colors.inversePrimary,
-                            strokeWidth = 3.dp, trackColor = colors.inverseOnSurface.copy(alpha = 0.18f),
-                        )
+                Column(
+                    Modifier.padding(start = 16.dp, end = 14.dp, top = 13.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        GlyphBadge(glyph, colors.primary, size = 32.dp, iconSize = 17.dp)
+                        Spacer(Modifier.width(10.dp))
+                        AnimatedContent(
+                            targetState = title,
+                            modifier = Modifier.weight(1f),
+                            transitionSpec = {
+                                (slideInVertically { it / 2 } + fadeIn(tween(140))) togetherWith
+                                    (slideOutVertically { -it / 2 } + fadeOut(tween(100))) using SizeTransform(clip = false)
+                            },
+                            label = "transferTitle",
+                        ) {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (fraction != null) {
+                            val pct = (animatedFraction * 100f).toInt().coerceIn(0, 100)
+                            Text(
+                                "$pct%",
+                                Modifier.padding(start = 8.dp),
+                                color = colors.primary,
+                                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                            )
+                        }
+                        if (activeTransfer?.cancellable == true && onCancel != null) {
+                            Spacer(Modifier.width(4.dp))
+                            IconAction(
+                                glyph = Glyph.Close,
+                                description = "取消任务",
+                                onClick = onCancel,
+                                tint = colors.onSurfaceVariant,
+                                size = 30.dp,
+                                iconSize = 15.dp,
+                            )
+                        }
+                    }
+
+                    val trackColor = colors.surfaceContainerHighest
+                    val barColor = colors.primary
+                    val glowColor = androidx.compose.ui.graphics.lerp(colors.primary, Color.White, 0.28f)
+                    Canvas(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(7.dp)
+                            .semantics {
+                                progressBarRangeInfo = if (fraction != null) {
+                                    ProgressBarRangeInfo(animatedFraction, 0f..1f)
+                                } else {
+                                    ProgressBarRangeInfo.Indeterminate
+                                }
+                            },
+                    ) {
+                        val r = size.height / 2f
+                        val corner = CornerRadius(r, r)
+                        drawRoundRect(trackColor, cornerRadius = corner)
+                        if (fraction != null) {
+                            val fillW = (size.width * animatedFraction).coerceIn(if (animatedFraction > 0.003f) size.height else 0f, size.width)
+                            if (fillW > 0.5f) {
+                                drawRoundRect(
+                                    brush = androidx.compose.ui.graphics.Brush.horizontalGradient(
+                                        colors = listOf(barColor, glowColor),
+                                        startX = 0f,
+                                        endX = fillW,
+                                    ),
+                                    size = Size(fillW, size.height),
+                                    cornerRadius = corner,
+                                )
+                            }
+                        } else {
+                            val segW = size.width * 0.36f
+                            val startX = (sweepPhase * size.width - segW / 2f).coerceIn(0f, size.width)
+                            val endX = (sweepPhase * size.width + segW / 2f).coerceIn(0f, size.width)
+                            if (endX - startX > 2f) {
+                                drawRoundRect(
+                                    color = barColor,
+                                    topLeft = Offset(startX, 0f),
+                                    size = Size(endX - startX, size.height),
+                                    cornerRadius = corner,
+                                )
+                            }
+                        }
+                    }
+
+                    val fileName = activeTransfer?.fileName
+                    val sizeLabel = activeTransfer?.sizeLabel
+                    if (!fileName.isNullOrBlank() || !sizeLabel.isNullOrBlank()) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                fileName.orEmpty(),
+                                Modifier.weight(1f),
+                                color = colors.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!sizeLabel.isNullOrBlank()) {
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    sizeLabel,
+                                    color = colors.onSurfaceVariant,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                 }
-                Spacer(Modifier.width(10.dp))
-                AnimatedContent(
-                    targetState = last,
-                    transitionSpec = {
-                        (slideInVertically { it } + fadeIn()) togetherWith (slideOutVertically { -it } + fadeOut()) using
-                            SizeTransform(clip = false)
-                    },
-                    label = "busyText",
-                ) { Text(it, style = MaterialTheme.typography.labelLarge) }
+            }
+        } else {
+            Surface(
+                shape = CircleShape,
+                color = colors.inverseSurface,
+                contentColor = colors.inverseOnSurface,
+                shadowElevation = 12.dp,
+            ) {
+                Row(
+                    Modifier.padding(start = 12.dp, end = 20.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            color = colors.inversePrimary,
+                            strokeWidth = 3.dp,
+                            trackColor = colors.inverseOnSurface.copy(alpha = 0.18f),
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    AnimatedContent(
+                        targetState = lastText,
+                        transitionSpec = {
+                            (slideInVertically { it } + fadeIn()) togetherWith (slideOutVertically { -it } + fadeOut()) using
+                                SizeTransform(clip = false)
+                        },
+                        label = "busyText",
+                    ) { Text(it, style = MaterialTheme.typography.labelLarge) }
+                }
             }
         }
     }

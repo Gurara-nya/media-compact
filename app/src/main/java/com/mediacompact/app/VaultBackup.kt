@@ -45,6 +45,7 @@ internal object VaultBackup {
         settings: Map<String, String>,
         media: List<MediaEntry>,
         markers: (MediaEntry) -> List<TimeMarker>,
+        onProgress: ((index: Int, total: Int, name: String, writtenBytes: Long, totalBytes: Long) -> Unit)? = null,
         open: (MediaEntry) -> InputStream,
     ) {
         require(media.size <= MAX_RECORDS && settings.size <= MAX_SETTINGS)
@@ -55,6 +56,8 @@ internal object VaultBackup {
         val wrapped = TinkProtoKeysetFormat.serializeEncryptedKeyset(keyset, passwordAead(password, salt), context)
         val coroutine = currentCoroutineContext()
         val buffer = ByteArray(256 * 1024)
+        val totalBytes = media.sumOf { it.bytes.coerceAtLeast(0L) }
+        var writtenBytes = 0L
         DataOutputStream(BufferedOutputStream(destination)).use { outer ->
             outer.write(context)
             outer.writeInt(wrapped.size)
@@ -67,8 +70,9 @@ internal object VaultBackup {
                     output.writeString(value)
                 }
                 output.writeInt(media.size)
-                for (item in media) {
+                media.forEachIndexed { idx, item ->
                     coroutine.ensureActive()
+                    onProgress?.invoke(idx + 1, media.size, item.name, writtenBytes, totalBytes)
                     output.writeString(item.name)
                     output.writeString(item.mime)
                     output.writeLong(item.bytes)
@@ -83,6 +87,8 @@ internal object VaultBackup {
                             if (size < 0) throw EOFException("Media ended during backup")
                             output.write(buffer, 0, size)
                             remaining -= size
+                            writtenBytes += size
+                            onProgress?.invoke(idx + 1, media.size, item.name, writtenBytes, totalBytes)
                         }
                         if (input.read() != -1) throw IOException("Unexpected media length")
                     }
@@ -95,6 +101,7 @@ internal object VaultBackup {
         source: InputStream,
         password: CharArray,
         onSettings: (Map<String, String>) -> Unit,
+        onRecord: ((index: Int, total: Int, name: String, bytes: Long) -> Unit)? = null,
         restore: suspend (String, String, MediaAnnotations, InputStream) -> Unit,
     ) {
         StreamingAeadConfig.register()
@@ -118,7 +125,7 @@ internal object VaultBackup {
                 }
                 val count = input.readInt()
                 if (count !in 0..MAX_RECORDS) throw IOException("Invalid backup item count")
-                repeat(count) {
+                repeat(count) { idx ->
                     coroutine.ensureActive()
                     val name = input.readString()
                     val mime = input.readString()
@@ -127,6 +134,7 @@ internal object VaultBackup {
                         throw IOException("Invalid media record")
                     }
                     val annotations = if (legacy) MediaAnnotations() else input.readAnnotations(mime.startsWith("video/"), current)
+                    onRecord?.invoke(idx + 1, count, name, bytes)
                     restore(name, mime, annotations, RecordInput(input, bytes))
                 }
                 if (input.read() != -1) throw IOException("Unexpected data at the end of the backup")

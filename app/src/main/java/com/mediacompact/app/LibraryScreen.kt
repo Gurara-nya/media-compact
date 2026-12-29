@@ -607,6 +607,7 @@ private fun LibraryApp(model: LibraryViewModel, onLock: (Offset) -> Unit) {
                             onOpenLink = ::openLink,
                             onPromoteCover = { image -> model.promoteCover(current, image) },
                             onRemoveCover = { image -> model.removeCover(current, image) },
+                            onReorderCovers = { order -> model.reorderCovers(current, order) },
                         )
                     }
                 }

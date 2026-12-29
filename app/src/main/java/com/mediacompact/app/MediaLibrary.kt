@@ -328,22 +328,36 @@ internal class MediaLibrary(private val context: Context) {
     }
 
     /**
-     * Binds [images] to [video] as covers, after the covers it already has. A picture can belong to one video
-     * only, so binding it here takes it away from any other.
+     * Binds [images] to [video] as covers. When [putOnTop] is true (e.g. HyperOS drag-to-stack), the newly stacked
+     * images land at the front of the stack so the dropped card immediately becomes the hero cover.
      */
-    fun addCovers(video: String, images: List<String>) {
+    fun addCovers(video: String, images: List<String>, putOnTop: Boolean = false) {
         val db = database.writableDatabase
         db.beginTransaction()
         try {
-            var position = db.rawQuery("SELECT COALESCE(MAX(position), -1) FROM media_covers WHERE video_id = ?", arrayOf(video))
-                .use { if (it.moveToFirst()) it.getInt(0) else -1 }
-            images.distinct().filter { it != video }.forEach { image ->
-                db.delete("media_covers", "image_id = ?", arrayOf(image))
-                db.insertOrThrow("media_covers", null, ContentValues().apply {
-                    put("video_id", video)
-                    put("image_id", image)
-                    put("position", ++position)
-                })
+            val clean = images.distinct().filter { it != video }
+            if (putOnTop) {
+                var position = db.rawQuery("SELECT COALESCE(MIN(position), 0) FROM media_covers WHERE video_id = ?", arrayOf(video))
+                    .use { if (it.moveToFirst()) it.getInt(0) else 0 }
+                clean.asReversed().forEach { image ->
+                    db.delete("media_covers", "image_id = ?", arrayOf(image))
+                    db.insertOrThrow("media_covers", null, ContentValues().apply {
+                        put("video_id", video)
+                        put("image_id", image)
+                        put("position", --position)
+                    })
+                }
+            } else {
+                var position = db.rawQuery("SELECT COALESCE(MAX(position), -1) FROM media_covers WHERE video_id = ?", arrayOf(video))
+                    .use { if (it.moveToFirst()) it.getInt(0) else -1 }
+                clean.forEach { image ->
+                    db.delete("media_covers", "image_id = ?", arrayOf(image))
+                    db.insertOrThrow("media_covers", null, ContentValues().apply {
+                        put("video_id", video)
+                        put("image_id", image)
+                        put("position", ++position)
+                    })
+                }
             }
             db.setTransactionSuccessful()
         } finally {
@@ -365,9 +379,29 @@ internal class MediaLibrary(private val context: Context) {
         )
     }
 
+    /** Persists an explicit cover stack order for [video]; position 0 becomes the front hero cover. */
+    fun reorderCovers(video: String, orderedImageIds: List<String>) {
+        if (orderedImageIds.isEmpty()) return
+        val db = database.writableDatabase
+        db.beginTransaction()
+        try {
+            orderedImageIds.distinct().forEachIndexed { idx, imageId ->
+                db.update(
+                    "media_covers",
+                    ContentValues().apply { put("position", idx) },
+                    "video_id = ? AND image_id = ?",
+                    arrayOf(video, imageId),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     /** The stored thumbnail of an item known only by id, such as a cover of a stacked video. */
-    private fun storedThumbnail(id: String): Bitmap? {
-        memoryThumbnails.get(id)?.let { return it }
+    fun storedThumbnail(id: String): Bitmap? {
+        memoryThumbnails.get(id)?.takeUnless { it.isRecycled }?.let { return it }
         val file = thumbnailFile(id)
         if (!file.exists()) return null
         val image = crypto.input(file, id, thumbnail = true).use { BitmapFactory.decodeStream(it) }

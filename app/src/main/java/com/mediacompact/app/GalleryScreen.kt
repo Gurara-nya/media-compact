@@ -9,6 +9,7 @@ import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.VisibilityThreshold
@@ -108,8 +109,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
@@ -117,6 +120,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -157,7 +161,9 @@ import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private const val MinColumns = 2
 
@@ -199,6 +205,13 @@ internal class TileRegistry {
 
     /** Exact bounds of the rendered inner media card (accounting for stack insets and selection scale). */
     fun visualBoundsOf(key: String): Rect? = (visualTiles[key] ?: tiles[key])?.takeIf { it.isAttached }?.boundsInRoot()
+
+    /** Local bounds of [key] inside the grid container, used to lift cards smoothly during drag-to-stack. */
+    fun localBoundsOf(key: String): Rect? {
+        val parent = grid?.takeIf { it.isAttached } ?: return null
+        val target = tiles[key]?.takeIf { it.isAttached } ?: return null
+        return parent.localBoundingBoxOf(target, clipBounds = false)
+    }
 
     /** Current squircle corner radius of [key] in the grid. */
     fun cornerOf(key: String): Dp? = corners[key]
@@ -320,6 +333,7 @@ internal fun Gallery(
     val scrolled by remember { derivedStateOf { grid.firstVisibleItemIndex > 0 || grid.firstVisibleItemScrollOffset > 0 } }
     var pinchScale by remember { mutableFloatStateOf(1f) }
     var pinching by remember { mutableStateOf(false) }
+    val stackDrag = remember { StackDragState() }
     var naming by remember { mutableStateOf<TagNaming?>(null) }
     var deletingTag by remember { mutableStateOf<MediaTag?>(null) }
     val dock by animateDpAsState(if (miniPlayer && !selecting) 80.dp else 0.dp, Motion.smooth(), label = "miniDock")
@@ -562,6 +576,8 @@ internal fun Gallery(
                                 selected = entry.id in selection,
                                 selecting = selecting,
                                 hidden = entry.id == openedId && cell.section == state.openedSection,
+                                stackDraggingSelf = stackDrag.dragged?.key == cell.key,
+                                stackDropTarget = stackDrag.hoveredTarget?.key == cell.key,
                                 registry = registry,
                                 tileKey = cell.key,
                                 introDelay = if (intro && index < 36) index * 26 else -1,
@@ -593,6 +609,8 @@ internal fun Gallery(
                                         tiles = { currentTiles },
                                         selection = { currentSelection },
                                         onSelection = onSelectionChange,
+                                        stackDrag = stackDrag,
+                                        onStackCover = { video, image -> model.bindCovers(video, listOf(image), putOnTop = true) },
                                         columns = { currentCount },
                                         maxColumns = maxColumns,
                                         onColumns = onColumnsChange,
@@ -697,6 +715,11 @@ internal fun Gallery(
                                         }
                                     }
                                 },
+                            )
+                            FloatingStackDragCard(
+                                state = stackDrag,
+                                model = model,
+                                corner = corner,
                             )
                         }
                     }
@@ -1441,10 +1464,30 @@ private fun SelectionBar(
 /** How much longer than a long press a finger must rest on a tile, without moving, to open its peek. */
 private const val PeekExtraMillis = 500L
 
+/** Live drag state for HyperOS-style long-press drag-to-stack right on the gallery grid. */
+internal class StackDragState {
+    var dragged by mutableStateOf<GridTile?>(null)
+    var pointerInGrid by mutableStateOf(Offset.Zero)
+    var cardSizePx by mutableStateOf(Size.Zero)
+    var hoveredTarget by mutableStateOf<GridTile?>(null)
+    var velocityX by mutableFloatStateOf(0f)
+
+    fun reset() {
+        dragged = null
+        hoveredTarget = null
+        velocityX = 0f
+    }
+}
+
+private fun canStackTogether(a: MediaEntry, b: MediaEntry): Boolean {
+    if (a.id == b.id || a.local || b.local || a.audio || b.audio) return false
+    return (a.video && !b.video) || (!a.video && b.video)
+}
+
 /**
  * Grid-level gestures that tiles cannot express on their own: pinch to change the column count, long-press then
- * drag to select a range with edge auto-scroll, and a longer, still hold that opens a tile's peek. Runs on the
- * initial pass so it can claim the pointer before the grid starts scrolling.
+ * drag to stack cards (HyperOS desktop card-stacking when starting from browse mode) or range-select (when already
+ * selecting), and a longer, still hold that opens a tile's interactive stack peek.
  */
 private fun Modifier.galleryGestures(
     grid: LazyGridState,
@@ -1452,6 +1495,8 @@ private fun Modifier.galleryGestures(
     tiles: () -> List<GridTile>,
     selection: () -> Set<String>,
     onSelection: (Set<String>) -> Unit,
+    stackDrag: StackDragState,
+    onStackCover: (video: MediaEntry, image: MediaEntry) -> Unit,
     columns: () -> Int,
     maxColumns: Int,
     onColumns: (Int) -> Unit,
@@ -1460,7 +1505,7 @@ private fun Modifier.galleryGestures(
     onPeek: (GridTile) -> Unit,
     haptics: HapticFeedback,
     scope: CoroutineScope,
-): Modifier = pointerInput(grid, registry, maxColumns) {
+): Modifier = pointerInput(grid, registry, maxColumns, stackDrag) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
         val slop = viewConfiguration.touchSlop
@@ -1483,7 +1528,7 @@ private fun Modifier.galleryGestures(
                 pinchColumns(columns, maxColumns, onColumns, onPinch, haptics)
                 onPinchEnd()
             }
-            null -> dragSelect(down, grid, registry, tiles, selection, onSelection, onPeek, haptics, scope)
+            null -> dragSelectOrStack(down, grid, registry, tiles, selection, onSelection, stackDrag, onStackCover, onPeek, haptics, scope)
             else -> Unit
         }
     }
@@ -1527,39 +1572,75 @@ private suspend fun AwaitPointerEventScope.pinchColumns(
 }
 
 /**
- * After a long press the tile is armed. Moving the finger starts a range selection, lifting it selects the tile,
- * and keeping it still for another [PeekExtraMillis] opens the peek instead, so the two never fight over one gesture.
+ * After a long press the tile is armed:
+ * - Lifting without moving selects the tile.
+ * - Keeping the finger still for another [PeekExtraMillis] opens the HyperOS interactive stack peek.
+ * - Dragging while already selecting performs range selection; dragging an image or video in browse mode when a
+ *   stackable counterpart is in the grid lifts the card into HyperOS drag-to-stack mode.
  */
-private suspend fun AwaitPointerEventScope.dragSelect(
+private suspend fun AwaitPointerEventScope.dragSelectOrStack(
     down: PointerInputChange,
     grid: LazyGridState,
     registry: TileRegistry,
     tiles: () -> List<GridTile>,
     selection: () -> Set<String>,
     onSelection: (Set<String>) -> Unit,
+    stackDrag: StackDragState,
+    onStackCover: (video: MediaEntry, image: MediaEntry) -> Unit,
     onPeek: (GridTile) -> Unit,
     haptics: HapticFeedback,
     scope: CoroutineScope,
 ) {
     val anchorKey = registry.idAt(down.position) ?: return
-    val anchor = tiles().indexOfFirst { it.key == anchorKey }.takeIf { it >= 0 } ?: return
+    val currentList = tiles()
+    val anchor = currentList.indexOfFirst { it.key == anchorKey }.takeIf { it >= 0 } ?: return
+    val anchorTile = currentList[anchor]
     val before = selection()
-    val adding = tiles()[anchor].entry.id !in before
+    val canDragStack = before.isEmpty() && !anchorTile.entry.audio && !anchorTile.entry.local &&
+        currentList.any { canStackTogether(anchorTile.entry, it.entry) }
+    val adding = anchorTile.entry.id !in before
     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
     var last = anchor
-    var started = false
+    var selectingRange = false
+    var stacking = false
+
     fun select(target: Int) {
         val list = tiles()
         val range = (minOf(anchor, target)..maxOf(anchor, target)).mapNotNull { list.getOrNull(it)?.entry?.id }
         onSelection(if (adding) before + range else before - range.toSet())
     }
-    fun start() {
-        if (!started) {
-            started = true
+
+    fun startSelect() {
+        if (!selectingRange && !stacking) {
+            selectingRange = true
             select(anchor)
         }
     }
-    fun track(position: Offset) {
+
+    fun updateStackHover(position: Offset) {
+        val key = registry.idAt(position)
+        val candidate = key?.let { k -> tiles().firstOrNull { it.key == k } }
+        val valid = candidate?.takeIf { canStackTogether(anchorTile.entry, it.entry) }
+        if (valid?.key != stackDrag.hoveredTarget?.key) {
+            stackDrag.hoveredTarget = valid
+            if (valid != null) haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
+        }
+    }
+
+    fun startStackDrag(position: Offset) {
+        if (stacking || selectingRange) return
+        stacking = true
+        val bounds = registry.localBoundsOf(anchorKey)
+        stackDrag.cardSizePx = bounds?.size ?: Size(280f, 280f)
+        stackDrag.pointerInGrid = position
+        stackDrag.dragged = anchorTile
+        stackDrag.hoveredTarget = null
+        stackDrag.velocityX = 0f
+        haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+        updateStackHover(position)
+    }
+
+    fun trackSelect(position: Offset) {
         val key = registry.idAt(position) ?: return
         val index = tiles().indexOfFirst { it.key == key }
         if (index >= 0 && index != last) {
@@ -1568,7 +1649,9 @@ private suspend fun AwaitPointerEventScope.dragSelect(
             haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
         }
     }
+
     var pointer = down.position
+    var prevPointer = down.position
     val slop = viewConfiguration.touchSlop
     val zone = 72.dp.toPx()
     val maxStep = 22.dp.toPx()
@@ -1578,28 +1661,29 @@ private suspend fun AwaitPointerEventScope.dragSelect(
     val autoScroll = scope.launch {
         while (isActive) {
             val height = grid.layoutInfo.viewportSize.height.toFloat()
+            val activeDrag = selectingRange || stacking
             val step = when {
-                !started -> 0f
+                !activeDrag -> 0f
                 pointer.y < zone -> -maxStep * (1f - pointer.y / zone).coerceIn(0f, 1f)
                 pointer.y > height - zone -> maxStep * (1f - (height - pointer.y) / zone).coerceIn(0f, 1f)
                 else -> 0f
             }
             if (step != 0f) {
                 grid.scrollBy(step)
-                track(pointer)
+                if (stacking) updateStackHover(pointer) else trackSelect(pointer)
             }
             withFrameNanos { }
         }
     }
     try {
         while (true) {
-            val event = if (started) {
+            val event = if (selectingRange || stacking) {
                 awaitPointerEvent(PointerEventPass.Initial)
             } else {
                 withTimeoutOrNull((peekAt - now).coerceAtLeast(1L)) { awaitPointerEvent(PointerEventPass.Initial) }
             }
             if (event == null) {
-                // Held still long enough: this is a peek, not a selection.
+                // Held still long enough: open the HyperOS interactive stack peek.
                 haptics.performHapticFeedback(HapticFeedbackType.Confirm)
                 tiles().firstOrNull { it.key == anchorKey }?.let(onPeek)
                 while (true) {
@@ -1613,15 +1697,147 @@ private suspend fun AwaitPointerEventScope.dragSelect(
             event.changes.forEach { it.consume() }
             now = change.uptimeMillis
             if (!change.pressed) {
-                start()
+                if (stacking) {
+                    val target = stackDrag.hoveredTarget
+                    if (target != null && canStackTogether(anchorTile.entry, target.entry)) {
+                        haptics.performHapticFeedback(HapticFeedbackType.Confirm)
+                        val video = if (anchorTile.entry.video) anchorTile.entry else target.entry
+                        val image = if (anchorTile.entry.video) target.entry else anchorTile.entry
+                        onStackCover(video, image)
+                    }
+                } else {
+                    startSelect()
+                }
                 break
             }
+            prevPointer = pointer
             pointer = change.position
-            if (!started && (pointer - down.position).getDistance() > slop) start()
-            if (started) track(pointer)
+            if (!selectingRange && !stacking && (pointer - down.position).getDistance() > slop) {
+                if (canDragStack) startStackDrag(pointer) else startSelect()
+            }
+            if (stacking) {
+                stackDrag.pointerInGrid = pointer
+                stackDrag.velocityX = (stackDrag.velocityX * 0.65f + (pointer.x - prevPointer.x) * 0.35f).coerceIn(-40f, 40f)
+                updateStackHover(pointer)
+            } else if (selectingRange) {
+                trackSelect(pointer)
+            }
         }
     } finally {
         autoScroll.cancel()
+        stackDrag.reset()
+    }
+}
+
+/** Floating lifted card overlay for HyperOS-style drag-to-stack with luminous border, tilt, and magnetic shrink. */
+@Composable
+private fun BoxScope.FloatingStackDragCard(
+    state: StackDragState,
+    model: LibraryViewModel,
+    corner: Dp,
+) {
+    val dragged = state.dragged ?: return
+    val colors = MaterialTheme.colorScheme
+    val density = LocalDensity.current
+    val hoveringTarget = state.hoveredTarget != null
+    val scale by animateFloatAsState(
+        if (hoveringTarget) 0.76f else 1.06f,
+        spring(dampingRatio = 0.66f, stiffness = 440f),
+        label = "stackDragScale",
+    )
+    val tilt by animateFloatAsState(
+        if (hoveringTarget) -6.5f else (state.velocityX * 0.42f).coerceIn(-10f, 10f),
+        spring(dampingRatio = 0.72f, stiffness = 360f),
+        label = "stackDragTilt",
+    )
+    val widthDp = with(density) { state.cardSizePx.width.coerceIn(140f, 360f).toDp() }
+    val heightDp = with(density) { state.cardSizePx.height.coerceIn(140f, 360f).toDp() }
+    val cardShape = SquircleShape((corner + 4.dp).coerceAtLeast(16.dp))
+    val offsetX = (state.pointerInGrid.x - state.cardSizePx.width.coerceIn(140f, 360f) / 2f).roundToInt()
+    val offsetY = (state.pointerInGrid.y - state.cardSizePx.height.coerceIn(140f, 360f) / 2f - with(density) { 18.dp.toPx() }).roundToInt()
+
+    Column(
+        Modifier
+            .offset { IntOffset(offsetX, offsetY - with(density) { 34.dp.toPx() }.roundToInt()) }
+            .width(widthDp)
+            .graphicsLayer { clip = false },
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        androidx.compose.material3.Surface(
+            shape = CircleShape,
+            color = if (hoveringTarget) colors.primary else Color(0xD91A1F2B),
+            contentColor = if (hoveringTarget) colors.onPrimary else Color.White,
+            shadowElevation = 8.dp,
+        ) {
+            Row(
+                Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Mark(Glyph.Stack, if (hoveringTarget) colors.onPrimary else Color(0xFFB5C3FF), 13.dp)
+                Text(
+                    when {
+                        hoveringTarget -> "松手叠为封面"
+                        dragged.entry.video -> "拖到图片设为封面"
+                        else -> "拖到视频叠为封面"
+                    },
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    maxLines = 1,
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Box(
+            Modifier
+                .size(widthDp, heightDp)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    rotationZ = tilt
+                }
+                .shadow(22.dp, cardShape, ambientColor = colors.primary.copy(alpha = 0.45f), spotColor = colors.primary.copy(alpha = 0.55f))
+                .clip(cardShape)
+                .background(colors.surfaceContainerHigh)
+                .border(
+                    width = if (hoveringTarget) 2.2.dp else 1.2.dp,
+                    brush = Brush.linearGradient(
+                        listOf(
+                            Color.White.copy(alpha = 0.72f),
+                            colors.primary.copy(alpha = 0.85f),
+                            Color.White.copy(alpha = 0.36f),
+                        ),
+                    ),
+                    shape = cardShape,
+                ),
+        ) {
+            Thumbnail(dragged.entry, model)
+            // HyperOS luminous touch sheen inside the lifted card
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(Color.White.copy(alpha = if (hoveringTarget) 0.24f else 0.14f), Color.Transparent),
+                        ),
+                    ),
+            )
+            if (dragged.entry.video) VideoBadge(dragged.entry.duration)
+        }
+    }
+}
+
+@Composable
+private fun StackBackingThumbnail(id: String, model: LibraryViewModel, dimAlpha: Float) = key(id) {
+    val cached = remember(id) { model.cachedThumbnailById(id) }
+    val bitmap by produceState(cached, id) {
+        if (value == null) value = model.thumbnailById(id)
+    }
+    val image = remember(bitmap) { bitmap?.asImageBitmap() }
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
+        if (image != null) {
+            Image(image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        }
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = dimAlpha)))
     }
 }
 
@@ -1643,6 +1859,8 @@ internal fun MediaTile(
     onLongPress: (() -> Unit)?,
     modifier: Modifier = Modifier,
     onPeek: (() -> Unit)? = null,
+    stackDraggingSelf: Boolean = false,
+    stackDropTarget: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val appear = remember { Animatable(if (introDelay >= 0) 0f else 1f) }
@@ -1656,12 +1874,19 @@ internal fun MediaTile(
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
         when {
+            stackDropTarget -> 1.07f
+            stackDraggingSelf -> 0.91f
             selected -> 0.84f
             pressed -> 0.95f
             else -> 1f
         },
-        spring(dampingRatio = 0.6f, stiffness = 520f),
+        spring(dampingRatio = 0.62f, stiffness = 500f),
         label = "tileScale",
+    )
+    val dragGhostAlpha by animateFloatAsState(
+        if (stackDraggingSelf) 0.24f else 1f,
+        tween(150),
+        label = "tileDragGhost",
     )
     val radius by animateDpAsState(if (selected) corner + 10.dp else corner, Motion.smooth(), label = "tileCorner")
     val backdrop by animateColorAsState(if (selected) colors.primaryContainer else Color.Transparent, tween(200), label = "tileBackdrop")
@@ -1671,7 +1896,7 @@ internal fun MediaTile(
             .aspectRatio(1f)
             .graphicsLayer {
                 val progress = appear.value
-                alpha = progress.coerceIn(0f, 1f)
+                alpha = progress.coerceIn(0f, 1f) * dragGhostAlpha
                 translationY = (1f - progress) * 28.dp.toPx()
                 val grow = 0.9f + 0.1f * progress
                 scaleX = grow
@@ -1703,39 +1928,71 @@ internal fun MediaTile(
                 }
             },
     ) {
-        // A video with covers is a small stack: the cover on top, two cards peeking out towards the top right.
+        // HyperOS-style top-peeking multi-layer photo stack showing real 2nd/3rd cover previews behind the front card.
         val stacked = entry.video && entry.covers.isNotEmpty()
-        val inset = if (stacked) (corner * 0.6f).coerceIn(5.dp, 9.dp) else 0.dp
-        if (stacked) {
-            val edge = SquircleShape(radius)
-            Box(
-                Modifier.fillMaxSize().padding(start = inset, bottom = inset)
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                    }
-                    .clip(edge).background(colors.surfaceContainerHighest).border(1.dp, colors.outlineVariant, edge),
-            )
-            Box(
-                Modifier.fillMaxSize().padding(inset / 2)
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                    }
-                    .clip(edge).background(colors.surfaceContainerHigh).border(1.dp, colors.outlineVariant, edge),
-            )
+        val secondBackingId = if (stacked) entry.covers.getOrNull(1) ?: entry.id else null
+        val thirdBackingId = if (stacked) entry.covers.getOrNull(2) ?: if (entry.covers.size >= 2) entry.id else null else null
+        val frontTopInset = when {
+            thirdBackingId != null -> 9.dp
+            stacked -> 5.5.dp
+            else -> 0.dp
         }
+        if (thirdBackingId != null) {
+            val backShape = SquircleShape((radius - 3.dp).coerceAtLeast(6.dp))
+            Box(
+                Modifier.fillMaxSize()
+                    .padding(start = 11.dp, end = 11.dp, top = 0.dp, bottom = 10.dp)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        alpha = if (hidden) 0f else 1f
+                    }
+                    .clip(backShape)
+                    .border(0.7.dp, Color.White.copy(alpha = 0.24f), backShape),
+            ) {
+                StackBackingThumbnail(thirdBackingId, model, dimAlpha = 0.42f)
+            }
+        }
+        if (secondBackingId != null) {
+            val midShape = SquircleShape((radius - 1.5.dp).coerceAtLeast(7.dp))
+            Box(
+                Modifier.fillMaxSize()
+                    .padding(start = 5.5.dp, end = 5.5.dp, top = if (thirdBackingId != null) 4.5.dp else 0.dp, bottom = 5.dp)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        alpha = if (hidden) 0f else 1f
+                    }
+                    .clip(midShape)
+                    .border(0.8.dp, Color.White.copy(alpha = 0.30f), midShape),
+            ) {
+                StackBackingThumbnail(secondBackingId, model, dimAlpha = 0.22f)
+            }
+        }
+        val frontShape = SquircleShape(radius)
         Box(
             Modifier.fillMaxSize()
-                .padding(top = inset, end = inset)
+                .padding(top = frontTopInset)
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
                     alpha = if (hidden) 0f else 1f
                 }
                 .onPlaced { registry?.registerVisual(tileKey, it, radius) }
-                .clip(SquircleShape(radius))
-                .background(colors.surfaceContainerHigh),
+                .then(if (stacked) Modifier.shadow(5.dp, frontShape, ambientColor = Color.Black.copy(alpha = 0.38f)) else Modifier)
+                .clip(frontShape)
+                .background(colors.surfaceContainerHigh)
+                .then(
+                    if (stacked) {
+                        Modifier.border(
+                            0.8.dp,
+                            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.34f), Color.Transparent)),
+                            frontShape,
+                        )
+                    } else {
+                        Modifier
+                    },
+                ),
         ) {
             if (entry.audio) AudioTile(entry, model) else Thumbnail(entry, model)
             if (entry.video) VideoBadge(entry.duration)
@@ -1759,8 +2016,17 @@ internal fun MediaTile(
             if (stacked || entry.link != null) {
                 Row(
                     Modifier.align(Alignment.BottomStart).padding(start = 5.dp, bottom = 5.dp)
-                        .background(Color.Black.copy(alpha = 0.38f), CircleShape)
-                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.46f))
+                        .border(0.6.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                        .then(
+                            if (stacked && !selecting && onPeek != null) {
+                                Modifier.clickable(role = Role.Button, onClickLabel = "展开封面堆叠", onClick = onPeek)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(horizontal = 6.5.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
@@ -1798,9 +2064,64 @@ internal fun MediaTile(
                 ) { Equalizer(playing, Color.White, Modifier.size(12.dp)) }
             }
         }
+        // HyperOS luminous glowing merge frame when a dragged card hovers over this stackable target
+        if (stackDropTarget) {
+            val haloTransition = rememberInfiniteTransition(label = "stackMergeHalo")
+            val sweepDeg by haloTransition.animateFloat(
+                initialValue = 0f,
+                targetValue = 360f,
+                animationSpec = infiniteRepeatable(tween(1400, easing = LinearEasing), RepeatMode.Restart),
+                label = "haloAngle",
+            )
+            val primaryColor = colors.primary
+            val tertiaryColor = colors.tertiary
+            Canvas(
+                Modifier
+                    .fillMaxSize()
+                    .padding(top = frontTopInset)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                    },
+            ) {
+                val strokePx = 3.dp.toPx()
+                val cr = CornerRadius(radius.toPx(), radius.toPx())
+                val rad = Math.toRadians(sweepDeg.toDouble())
+                val dx = cos(rad).toFloat() * size.width * 0.72f
+                val dy = sin(rad).toFloat() * size.height * 0.72f
+                val c = Offset(size.width / 2f, size.height / 2f)
+                drawRoundRect(
+                    color = primaryColor.copy(alpha = 0.16f),
+                    cornerRadius = cr,
+                )
+                drawRoundRect(
+                    brush = Brush.linearGradient(
+                        colors = listOf(Color.White, primaryColor, tertiaryColor, Color.White.copy(alpha = 0.85f)),
+                        start = Offset(c.x - dx, c.y - dy),
+                        end = Offset(c.x + dx, c.y + dy),
+                    ),
+                    cornerRadius = cr,
+                    style = Stroke(width = strokePx),
+                )
+            }
+            androidx.compose.material3.Surface(
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = frontTopInset + 6.dp),
+                shape = CircleShape,
+                color = colors.primary,
+                contentColor = colors.onPrimary,
+                shadowElevation = 6.dp,
+            ) {
+                Text(
+                    if (stacked) "+1 封面" else "叠为封面",
+                    Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                )
+            }
+        }
         AnimatedVisibility(
             visible = selecting,
-            modifier = Modifier.align(Alignment.TopStart).padding(7.dp),
+            modifier = Modifier.align(Alignment.TopStart).padding(top = frontTopInset + 7.dp, start = 7.dp),
             enter = scaleIn(spring(dampingRatio = 0.55f, stiffness = 600f), initialScale = 0.3f) + fadeIn(),
             exit = scaleOut(tween(140), targetScale = 0.3f) + fadeOut(tween(120)),
         ) { SelectionCheck(selected) }

@@ -184,7 +184,7 @@ internal class PrivacyLock(context: Context) {
     private fun encode(bytes: ByteArray) = Base64.encodeToString(bytes, Base64.NO_WRAP)
 
     companion object {
-        const val DEFAULT_PIN = "3570"
+        const val DEFAULT_PIN = "0000"
         private const val ITERATIONS = 120_000
         private const val KEY_LOCKED = "locked"
         private const val KEY_AUTO = "auto_lock"

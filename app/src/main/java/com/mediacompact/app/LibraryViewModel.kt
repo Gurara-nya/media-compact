@@ -745,9 +745,13 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     }
 
     /** Stacks [images] onto [video] as its covers; they leave the grid and show up in the video's stack. */
-    fun bindCovers(video: MediaEntry, images: List<MediaEntry>) = editCovers(
-        if (images.size == 1) "已设为视频封面" else "已把 ${images.size} 张图片设为视频封面",
-    ) { library.addCovers(video.id, images.map { it.id }); listOf(video.id) }
+    fun bindCovers(video: MediaEntry, images: List<MediaEntry>, putOnTop: Boolean = false) = editCovers(
+        when {
+            putOnTop && images.size == 1 -> "已叠为视频封面"
+            images.size == 1 -> "已设为视频封面"
+            else -> "已把 ${images.size} 张图片设为视频封面"
+        },
+    ) { library.addCovers(video.id, images.map { it.id }, putOnTop = putOnTop); listOf(video.id) }
 
     /** Takes one picture off a video's stack; it returns to the grid as an ordinary picture. */
     fun removeCover(video: MediaEntry, image: String) =
@@ -756,6 +760,27 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
     /** Puts one cover on top of the stack, so it becomes the picture shown for the video. */
     fun promoteCover(video: MediaEntry, image: String) =
         editCovers("已设为首张封面") { library.promoteCover(video.id, image); listOf(video.id) }
+
+    /** Persists a new cover order for a stacked video (index 0 becomes the front cover). */
+    fun reorderCovers(video: MediaEntry, orderedImageIds: List<String>) {
+        if (orderedImageIds.isEmpty()) return
+        viewModelScope.launch {
+            labelEdits.withLock {
+                try {
+                    val edited = withContext(Dispatchers.IO) {
+                        library.reorderCovers(video.id, orderedImageIds)
+                        library.entries(listOf(video.id))
+                    }
+                    replaceEdited(edited)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    notify("无法调整封面顺序")
+                }
+            }
+            refresh(keepLoaded = true)
+        }
+    }
 
     private fun editCovers(message: String, edit: () -> List<String>) {
         viewModelScope.launch {
@@ -1771,6 +1796,10 @@ internal class LibraryViewModel(application: Application) : AndroidViewModel(app
 
     /** Thumbnail already decoded in memory, so a tile can draw it in the first frame; a stack shows its top cover. */
     fun cachedThumbnail(entry: MediaEntry): Bitmap? = library.cachedThumbnail(entry.cover ?: entry.id)
+
+    fun cachedThumbnailById(id: String): Bitmap? = library.cachedThumbnail(id)
+
+    suspend fun thumbnailById(id: String): Bitmap? = loadBitmap { library.storedThumbnail(id) }
 
     /** The item's own picture, a frame for videos even when they have covers; the viewer and player use it. */
     suspend fun frame(entry: MediaEntry): Bitmap? = loadBitmap { library.frame(entry) }
